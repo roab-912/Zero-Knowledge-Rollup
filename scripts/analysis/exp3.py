@@ -369,24 +369,43 @@ def figures(pipelines, outdir, font_size=8, width=8.5, comparisons=(), tie_rtol=
             return f"{backend}/{label}"
         return "verify (local)" if stage == "verify" else LABELS[stage]
 
-    def save(fig, name, title, note, legend=True):
-        if legend:
-            entries = {}
-            for ax in fig.axes:
-                handles, labels = ax.get_legend_handles_labels()
-                for handle, label in zip(handles, labels):
-                    entries.setdefault(label, handle)
-            if entries:
-                fig.legend(list(entries.values()), list(entries), loc="outside lower center",
-                           ncol=min(3, len(entries)), fontsize="small")
-        fig.suptitle(f"{title}\n{note}", fontsize=font_size)
+    panel_dir = outdir / "panels"
+    panel_dir.mkdir(exist_ok=True)
+
+    def new_panel():
+        return plt.subplots(figsize=(width * .5, width * .39), layout="constrained")
+
+    def save(fig, path, legend_columns=3, fixed_size=False):
+        entries = {}
+        for ax in fig.axes:
+            handles, labels = ax.get_legend_handles_labels()
+            for handle, label in zip(handles, labels):
+                entries.setdefault(label, handle)
+        if entries:
+            fig.legend(list(entries.values()), list(entries), loc="outside lower center",
+                       ncol=min(legend_columns, len(entries)), fontsize="small")
         for ext in formats:
-            fig.savefig(outdir / f"{name}.{ext}", dpi=dpi)
+            fig.savefig(path.with_suffix(f".{ext}"), dpi=dpi,
+                        bbox_inches=fig.bbox_inches if fixed_size else "tight")
         plt.close(fig)
 
-    fig, axes = plt.subplots(1, len(pipelines), squeeze=False,
-                             figsize=(width, width * .48), layout="constrained")
-    for index, (ax, p) in enumerate(zip(axes.flat, pipelines)):
+    def save_by_backend(name, selected, plot, stacked=False):
+        count = len(selected)
+        rows, columns = (count, 1) if stacked else (1, count)
+        height = width * .39 * count if stacked else width * .48
+        fig, axes = plt.subplots(rows, columns, squeeze=False, figsize=(width, height),
+                                 layout="constrained")
+        for index, (ax, p) in enumerate(zip(axes.flat, selected)):
+            plot(ax, p)
+            ax.set_title(f"({chr(97 + index)}) {p['backend']}", loc="left")
+        save(fig, outdir / name)
+
+        for p in selected:
+            fig, ax = new_panel()
+            plot(ax, p)
+            save(fig, panel_dir / f"{name}_{p['backend']}", legend_columns=2, fixed_size=True)
+
+    def plot_stage_times(ax, p):
         for stage in p["stages"]:
             data = [p["lookup"][int(n), stage] for n in p["n"]]
             t = np.array([r["wall_s_mean"] for r in data])
@@ -398,34 +417,28 @@ def figures(pipelines, outdir, font_size=8, width=8.5, comparisons=(), tie_rtol=
         ax.plot(p["n"], p["maximum"], color="0.35", linestyle="--", linewidth=1.3,
                 label="Maximum stage mean")
         ax.set(yscale="log", xlabel=r"Batch size $N$ [tx]", ylabel=r"$T_p(N)$ [s]")
-        ax.set_title(f"({chr(97 + index)}) {p['backend']}", loc="left")
         ax.set_xscale("log", base=2)
-    grouped = any(s in GROUP_LABELS for p in pipelines for s in p["stages"])
-    save(fig, "01_stage_times", "Grouped phase times and dominant-phase envelope" if grouped else
-         "Measured stage times and dominant-stage envelope",
-         "Time shading: +/- 1 SD; ZK commands include startup, local operations exclude it")
 
-    fig, axes = plt.subplots(len(pipelines), 1, squeeze=False,
-                             figsize=(width, width * .39 * len(pipelines)), layout="constrained")
+    save_by_backend("01_stage_times", pipelines, plot_stage_times)
+
     dominance_cmap = LinearSegmentedColormap.from_list("exp1_dominance", ["#FFFFFF", PROVER_COLORS[""]])
-    for index, (ax, p) in enumerate(zip(axes.flat, pipelines)):
+
+    def plot_dominance(ax, p):
         image = ax.imshow((p["times"] / p["maximum"][:, None]).T, aspect="auto",
                           vmin=0, vmax=1, cmap=dominance_cmap, interpolation="nearest")
         ax.set_xticks(range(len(p["n"])), [str(n) for n in p["n"]])
+        ax.tick_params(axis="x", labelrotation=90)
         ax.set_yticks(range(len(p["stages"])), [LABELS[s] for s in p["stages"]])
         ax.set(xlabel=r"Batch size $N$ [tx]")
-        ax.set_title(f"({chr(97 + index)}) {p['backend']}", loc="left")
         ax.grid(False)
         for i, dominant in enumerate(p["dominant"]):
             for stage in dominant:
                 ax.text(i, p["stages"].index(stage), "*", ha="center", va="center", color="white")
-        fig.colorbar(image, ax=ax, label=r"$T_p(N)/\max_q T_q(N)$")
-    save(fig, "02_stage_dominance", "Measured stage dominance",
-         "Stars identify the dominant stage(s); normalized elapsed time, not physical resource utilization", legend=False)
+        ax.figure.colorbar(image, ax=ax, label=r"$T_p(N)/\max_q T_q(N)$")
 
-    fig, axes = plt.subplots(1, len(pipelines), squeeze=False,
-                             figsize=(width, width * .48), layout="constrained")
-    for index, (ax, p) in enumerate(zip(axes.flat, pipelines)):
+    save_by_backend("02_stage_dominance", pipelines, plot_dominance, stacked=True)
+
+    def plot_rates(ax, p):
         color = PROVER_COLORS.get(p["backend"], "#555555")
         ax.plot(p["n"], p["n"] / p["maximum"], marker="o", markersize=3, color=color,
                 linestyle="-", label=f"{p['backend']}/ideal pipeline")
@@ -435,82 +448,85 @@ def figures(pipelines, outdir, font_size=8, width=8.5, comparisons=(), tie_rtol=
             ax.plot(p["n"], p["n"] / np.maximum(p["maximum"], p["release_period"]),
                     ":", color=color, label=f"{p['backend']}/with release interval")
         ax.set(xlabel=r"Batch size $N$ [tx]", ylabel=r"Derived rate [tx/s]", yscale="log")
-        ax.set_title(f"({chr(97 + index)}) {p['backend']}", loc="left")
         ax.set_xscale("log", base=2)
-    save(fig, "03_derived_rates", "Ideal pipeline bound and sequential rate estimate",
-         r"$N/\max_p T_p$ versus $N/\sum_p T_p$; neither is measured sustained rollup throughput")
 
+    save_by_backend("03_derived_rates", pipelines, plot_rates)
+
+    def plot_resource(ax, p, metric, ylabel):
+        for stage in p["stages"]:
+            data = [p["lookup"][int(n), stage] for n in p["n"]]
+            # Docker's system-wide counters cannot identify stage CPU/RAM/IO.
+            values = np.array([r[f"{metric}_mean"]
+                               if "system" not in r["resource_scope"].split("|") else np.nan for r in data])
+            if np.any(np.isfinite(values)):
+                style = stage_style(stage, p["backend"])
+                ax.plot(p["n"], values, label=stage_label(stage, p["backend"]), **style)
+                if metric == "cpu_total_s":
+                    sd = np.array([r[f"{metric}_stdev"] for r in data])
+                    ax.fill_between(p["n"], np.where(values - sd > 0, values - sd, np.nan),
+                                    values + sd, color=style["color"], alpha=.12)
+        ax.set(xlabel=r"Batch size $N$ [tx]", ylabel=ylabel)
+        ax.set_xscale("log", base=2)
+        # Log axes match Exp 1 for positive measurements. Keep genuine
+        # sampled zeros visible rather than replacing them by epsilon.
+        positive = any(np.any(line.get_ydata() > 0) for line in ax.lines)
+        zero = any(np.any(line.get_ydata() == 0) for line in ax.lines)
+        if zero or not positive:
+            ax.set_yscale("symlog", linthresh=1 if metric != "cpu_total_s" else .001)
+            ax.set_ylim(bottom=0)
+            if not positive:
+                ax.set_ylim(0, 1)
+        else:
+            ax.set_yscale("log")
+
+    resources = (
+        ("cpu", "cpu_total_s", r"$W_{\mathrm{CPU},p}(N)$ [core s]"),
+        ("ram", "rss_peak_bytes", r"$M_p^{\mathrm{peak}}(N)$ [bytes]"),
+        ("disk_reads", "io_read_bytes", r"$W_{\mathrm{IO,read},p}(N)$ [bytes]"),
+        ("disk_writes", "io_write_bytes", r"$W_{\mathrm{IO,write},p}(N)$ [bytes]"),
+    )
     for p in pipelines:
+        name = f"04_resources_{p['backend']}"
         fig, axes = plt.subplots(2, 2, figsize=(width, width * .78), layout="constrained")
-        for index, (ax, (metric, title, ylabel)) in enumerate(zip(axes.flat, [
-            ("cpu_total_s", "Total CPU work", r"$W_{\mathrm{CPU},p}(N)$ [core s]"),
-            ("rss_peak_bytes", "Peak memory occupancy", r"$M_p^{\mathrm{peak}}(N)$ [bytes]"),
-            ("io_read_bytes", "Disk reads", r"$W_{\mathrm{IO,read},p}(N)$ [bytes]"),
-            ("io_write_bytes", "Disk writes", r"$W_{\mathrm{IO,write},p}(N)$ [bytes]")])):
-            for stage in p["stages"]:
-                data = [p["lookup"][int(n), stage] for n in p["n"]]
-                # Docker's system-wide counters cannot identify stage CPU/RAM/IO.
-                values = np.array([r[f"{metric}_mean"]
-                                   if "system" not in r["resource_scope"].split("|") else np.nan for r in data])
-                if np.any(np.isfinite(values)):
-                    style = stage_style(stage, p["backend"])
-                    ax.plot(p["n"], values, label=stage_label(stage, p["backend"]), **style)
-                    if metric == "cpu_total_s":
-                        sd = np.array([r[f"{metric}_stdev"] for r in data])
-                        ax.fill_between(p["n"], np.where(values - sd > 0, values - sd, np.nan),
-                                        values + sd, color=style["color"], alpha=.12)
-            ax.set(xlabel=r"Batch size $N$ [tx]", ylabel=ylabel)
-            ax.set_title(f"({chr(97 + index)}) {title}", loc="left")
-            ax.set_xscale("log", base=2)
-            # Log axes match Exp 1 for positive measurements. Keep genuine
-            # sampled zeros visible rather than replacing them by epsilon.
-            positive = any(np.any(line.get_ydata() > 0) for line in ax.lines)
-            zero = any(np.any(line.get_ydata() == 0) for line in ax.lines)
-            if zero or not positive:
-                ax.set_yscale("symlog", linthresh=1 if metric != "cpu_total_s" else .001)
-                ax.set_ylim(bottom=0)
-                if not positive:
-                    ax.set_ylim(0, 1)
-            else:
-                ax.set_yscale("log")
-        save(fig, f"04_resources_{p['backend']}", f"CPU work, memory occupancy and I/O — {p['backend']}",
-             "CPU shading: +/- 1 SD; local operations: CPU only; Docker system counters omitted")
+        for ax, (suffix, metric, ylabel) in zip(axes.flat, resources):
+            plot_resource(ax, p, metric, ylabel)
+            panel_fig, panel_ax = new_panel()
+            plot_resource(panel_ax, p, metric, ylabel)
+            save(panel_fig, panel_dir / f"{name}_{suffix}", legend_columns=2, fixed_size=True)
+        save(fig, outdir / name)
+
+    def plot_proving_vs_verify(ax, p):
+        split = all((int(n), "proof") in p["lookup"] for n in p["n"])
+        stages = ("proof", "witness", "verify") if split else ("witness_and_proof", "verify")
+        for stage in stages:
+            if not all((int(n), stage) in p["lookup"] for n in p["n"]):
+                continue
+            data = [p["lookup"][int(n), stage] for n in p["n"]]
+            t = np.array([r["wall_s_mean"] for r in data])
+            sd = np.array([r["wall_s_stdev"] for r in data])
+            style = stage_style(stage, p["backend"])
+            ax.plot(p["n"], t, label=stage_label(stage, p["backend"]), **style)
+            ax.fill_between(p["n"], np.where(t - sd > 0, t - sd, np.nan), t + sd, color=style["color"], alpha=.12)
+        ax.set(xlabel=r"Batch size $N$ [tx]", ylabel=r"$T_p(N)$ [s]", yscale="log")
+        ax.set_xscale("log", base=2)
+        diagnostic = [p]
+        if split:
+            proof_times = np.array([[p["lookup"][int(n), s]["wall_s_mean"]
+                                     for s in ("proof", "verify")] for n in p["n"]])
+            proof_dominant = [tuple(s for s, t in zip(("proof", "verify"), ts)
+                                    if np.isclose(t, max(ts), rtol=tie_rtol, atol=0))
+                              for ts in proof_times]
+            diagnostic = [dict(p, stages=["proof", "verify"], times=proof_times,
+                               dominant=proof_dominant)]
+        for bracket_index, comparison in enumerate(diagnostic):
+            for crossing in crossover_brackets(comparison, tie_rtol):
+                if "verify" in (crossing["stage_before"], crossing["stage_after"]):
+                    ax.axvspan(crossing["N_low"], crossing["N_high"],
+                               color=PROVER_COLORS.get(p["backend"], "#555555"),
+                               alpha=.08 if bracket_index == 0 else .12)
 
     if comparisons:
-        fig, axes = plt.subplots(1, len(comparisons), squeeze=False,
-                                 figsize=(width, width * .48), layout="constrained")
-        for index, (ax, p) in enumerate(zip(axes.flat, comparisons)):
-            split = all((int(n), "proof") in p["lookup"] for n in p["n"])
-            stages = ("proof", "witness", "verify") if split else ("witness_and_proof", "verify")
-            for stage in stages:
-                if not all((int(n), stage) in p["lookup"] for n in p["n"]):
-                    continue
-                data = [p["lookup"][int(n), stage] for n in p["n"]]
-                t = np.array([r["wall_s_mean"] for r in data])
-                sd = np.array([r["wall_s_stdev"] for r in data])
-                style = stage_style(stage, p["backend"])
-                ax.plot(p["n"], t, label=stage_label(stage, p["backend"]), **style)
-                ax.fill_between(p["n"], np.where(t - sd > 0, t - sd, np.nan), t + sd, color=style["color"], alpha=.12)
-            ax.set(xlabel=r"Batch size $N$ [tx]", ylabel=r"$T_p(N)$ [s]", yscale="log")
-            ax.set_title(f"({chr(97 + index)}) {p['backend']}", loc="left")
-            ax.set_xscale("log", base=2)
-            diagnostic = [p]
-            if split:
-                proof_times = np.array([[p["lookup"][int(n), s]["wall_s_mean"]
-                                         for s in ("proof", "verify")] for n in p["n"]])
-                proof_dominant = [tuple(s for s, t in zip(("proof", "verify"), ts)
-                                        if np.isclose(t, max(ts), rtol=tie_rtol, atol=0))
-                                  for ts in proof_times]
-                diagnostic = [dict(p, stages=["proof", "verify"], times=proof_times,
-                                   dominant=proof_dominant)]
-            for bracket_index, comparison in enumerate(diagnostic):
-                for crossing in crossover_brackets(comparison, tie_rtol):
-                    if "verify" in (crossing["stage_before"], crossing["stage_after"]):
-                        ax.axvspan(crossing["N_low"], crossing["N_high"],
-                                   color=PROVER_COLORS.get(p["backend"], "#555555"),
-                                   alpha=.08 if bracket_index == 0 else .12)
-        save(fig, "05_proving_vs_verify", "Proof generation, witness calculation and local verification",
-             "Time shading: +/- 1 SD; vertical bands: measured crossing brackets")
+        save_by_backend("05_proving_vs_verify", comparisons, plot_proving_vs_verify)
 
     # Shared local measurements are displayed once, irrespective of the number
     # of prover backends; their global state size is explicit in the CSV.
@@ -532,9 +548,7 @@ def figures(pipelines, outdir, font_size=8, width=8.5, comparisons=(), tie_rtol=
                             color=style["color"], alpha=.12)
         ax.set(xlabel=r"Batch size $N$ [tx]", ylabel=r"$T_p(N)$ [s]", yscale="log")
         ax.set_xscale("log", base=2)
-        ax.set_title("(a) Global state processing", loc="left")
-        save(fig, "06_state_processing", "Global state computation and hashing",
-             "Time shading: +/- 1 SD; global account count is recorded separately from batch size")
+        save(fig, outdir / "06_state_processing")
 
 
 def main():
@@ -608,6 +622,11 @@ the diagnostic proving_total is never added to witness and proof.
 
 `01_stage_times` compares mean durations with one SD. `02_stage_dominance`
 shows T_stage/max(T_stage), with stars for the largest mean(s).
+Figures have no overall title. The `panels/` directory contains separate
+figures by prover for stage times, dominance, derived rates and
+proof/verification. Resource panels are exported by prover and metric.
+For example, `panels/01_stage_times_rapidsnark.pdf` is suitable for a
+standalone LaTeX subfigure. `06_state_processing` is already a single panel.
 `stage_metrics.csv` always retains detailed step metrics. `grouped_metrics.csv`
 contains grouped metrics when the grouped view is selected. `dominance.csv`
 and `transitions.csv` describe the selected view, which is also recorded in

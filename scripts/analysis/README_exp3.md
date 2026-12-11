@@ -86,7 +86,12 @@ python scripts/analysis/exp3.py --from bench-out/exp3/full_workflow --outdir ben
 ```
 
 Les figures principales affichent au plus six phases, plus l'enveloppe du
-maximum sur la figure des durées. `stage_metrics.csv` conserve les étapes
+maximum sur la figure des durées. Les figures sont exportées sans titre
+général. Le dossier `panels/` contient les graphiques individuels sans
+titre, par exemple `01_stage_times_rapidsnark.pdf` et
+`01_stage_times_snarkjs.pdf`. Les figures de ressources ont un panneau
+par prouveur et par métrique. `06_state_processing` est déjà un graphique
+individuel. `stage_metrics.csv` conserve les étapes
 détaillées ; `grouped_metrics.csv` contient les agrégats. `dominance.csv` et
 `transitions.csv` correspondent à la vue choisie, enregistrée dans le manifeste.
 Les diagnostics preuve/vérification et état global gardent leurs quelques

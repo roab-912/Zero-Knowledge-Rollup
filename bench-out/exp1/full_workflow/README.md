@@ -26,13 +26,13 @@ Les dérivées utilisent des différences finies logarithmiques centrées, unila
 
 ## Figures et tables
 
-- `01_times` : temps T_p, temps/transaction, débit équivalent Lambda_p et élasticité du débit gamma_Lambda,p.
-- `02_work_resources` : travail CPU (A), travail/transaction (B), moyenne des pics mémoire par batch (C) et par transaction (D).
+- `01_times` : temps par batch T_p (A), débit équivalent Lambda_p (C) et élasticité (D) du débit gamma_Lambda,p.
+- `02_work_resources` : travail CPU par batch (A) et par transaction (B), moyenne des pics mémoire par batch (C) et par transaction (D).
 Le panneau 02.D divise la moyenne des pics RSS par N : il décrit une occupation mémoire normalisée par transaction, pas une mesure de mémoire propre à chaque transaction ni un travail cumulatif.
-- `03_elasticities` : A amortissement CPU, B amortissement de l'occupation RAM, C élasticité du débit ; emplacement D vide. A et B : xi à gauche, gamma = 1 - xi à droite. C : gamma_Lambda,p à gauche, gamma_T,p = d ln T_p / d ln N = 1 - gamma_Lambda,p à droite. Les axes gauches croissent tous vers le haut : plus haut signifie un gain relatif plus grand, vert au-dessus de zéro et orange en dessous. Les axes droits sont inversés (0 à gauche = 1 à droite ; 1 à gauche = 0 à droite).
+- `03_elasticities` : A amortissement CPU, B amortissement de l'occupation RAM, C élasticité du débit. A et B : xi à gauche, gamma = 1 - xi à droite. C : gamma_Lambda,p à gauche, gamma_T,p = d ln T_p / d ln N = 1 - gamma_Lambda,p à droite. Les axes gauches croissent tous vers le haut : plus haut signifie un gain relatif plus grand, vert au-dessus de zéro et orange en dessous. Les axes droits sont inversés (0 à gauche = 1 à droite ; 1 à gauche = 0 à droite).
 Pour la RAM, gamma_RAM,p = d ln M_p^peak / d ln N et xi_RAM,p = -d ln(M_p^peak/N) / d ln N. Cet amortissement décrit la diminution de l'occupation mémoire normalisée par transaction ; il n'est pas automatiquement égal à l'élasticité du débit.
-- `04_amortization_vs_throughput` : comparaison de xi_CPU,p, xi_RAM,p et gamma_Lambda,p dans un panneau par prover et un pour verify ; mêmes échelles pour tous les panneaux. Le setup occupe le quatrième panneau si env est demandé.
-La grille 2 × 2 et les proportions des panneaux sont conservées ; les panneaux restants ne sont pas étirés.
+- `04_amortization_vs_throughput` : comparaison de xi_CPU,p, xi_RAM,p et gamma_Lambda,p dans un panneau par prover et un pour verify ; mêmes échelles pour tous les panneaux. Le setup possède son propre fichier si env est demandé.
+Chaque graphique est exporté individuellement dans le sous-dossier panels/.
 - `exp1.csv` : toutes les grandeurs par phase, prover et taille.
 - `observed_optima.csv` : maximum du débit par phase parmi les tailles mesurées admissibles.
 - `circuits.csv` : contraintes et tailles d'artefacts du manifeste (descripteurs, pas travail CPU ni volume DA publié).

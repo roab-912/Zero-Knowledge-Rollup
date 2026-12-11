@@ -222,29 +222,45 @@ def figures(series, outdir, args):
                         fontsize=args.fig_font_size * .85)
         return True
 
-    def panels(name, specs, note, reference=None, hidden_keys=()):
-        fig, axes = plt.subplots(2, 2, figsize=(args.fig_width, args.fig_width * .78),
-                                 layout="constrained")
-        for index, (ax, (key, title, ylabel, log_y)) in enumerate(zip(axes.flat, specs)):
-            ax.set_title(f"({chr(97 + index)}) {title}", loc="left")
-            for s in series:
-                label = f"{s['prover']}/{s['phase']}" if s["prover"] else s["phase"]
-                y = s[key]
-                y = np.where(y > 0, y, np.nan) if log_y else y
-                ax.plot(s["n"], y, marker="o", markersize=3, label=label,
-                        color=COLORS.get(s["prover"], "#555555"),
-                        linestyle=STYLES.get(s["phase"], "-"))
-                sd_key = {"t": "wall_sd", "w": "cpu_sd"}.get(key)
-                if sd_key:
-                    sd = s[sd_key]
-                    lower = np.where(y - sd > 0, y - sd, np.nan)
-                    ax.fill_between(s["n"], lower, y + sd, alpha=.12,
-                                    color=COLORS.get(s["prover"], "#555555"))
+    def plot_series(ax, key, log_y, memory=False):
+        for s in series:
+            label = f"{s['prover']}/{s['phase']}" if s["prover"] else s["phase"]
+            y = s[key]
+            if log_y:
+                y = np.where(y > 0, y, np.nan)
+            color = COLORS.get(s["prover"], "#555555")
+            ax.plot(s["n"], y, marker="D" if memory else "o", markersize=3,
+                    markerfacecolor="white" if memory else color, label=label,
+                    color=color, linestyle=STYLES.get(s["phase"], "-"))
+            sd_key = {"t": "wall_sd", "w": "cpu_sd", "w_per_tx": "cpu_sd"}.get(key)
+            if sd_key:
+                sd = s[sd_key] / s["n"] if key == "w_per_tx" else s[sd_key]
+                lower = np.where(y - sd > 0, y - sd, np.nan)
+                ax.fill_between(s["n"], lower, y + sd, alpha=.12, color=color)
+
+    panel_dir = outdir / "panels"
+    panel_dir.mkdir(exist_ok=True)
+
+    def new_panel():
+        return plt.subplots(figsize=(args.fig_width, args.fig_width * .78),
+                            layout="constrained")
+
+    def save_panel(fig, ax, name, columns=2):
+        fig.legend(loc="outside lower center", ncol=columns, fontsize="small")
+        for ext in args.fig_format:
+            fig.savefig(panel_dir / f"{name}.{ext}", dpi=args.fig_dpi,
+                        bbox_inches=fig.bbox_inches)
+        plt.close(fig)
+
+    def panels(name, specs):
+        for suffix, key, ylabel, log_y in specs:
+            fig, ax = new_panel()
+            plot_series(ax, key, log_y, memory=key in ("rss", "rss_per_tx"))
             ax.set_xscale("log", base=2)
             if log_y:
                 ax.set_yscale("log")
             ax.set(xlabel=r"Batch size $N$ [tx]", ylabel=ylabel)
-            shaded = shade_regimes(ax, key)
+            shade_regimes(ax, key)
             if name == "03_elasticities" and key in ("xi_w", "xi_ram", "eta"):
                 # Gains increase upwards on the primary axis; the complementary
                 # resource/time elasticity decreases upwards on the right.
@@ -258,63 +274,72 @@ def figures(series, outdir, args):
                 right.set_yticks(1 - ax.get_yticks())
                 right.tick_params(axis="y", colors="0.35")
                 right.yaxis.label.set_color("0.35")
-            if reference is not None and not shaded:
-                ax.axhline(1 if key == "gamma_w" else reference,
-                           color="0.4", linestyle=":", linewidth=1)
-        handles, labels = axes.flat[0].get_legend_handles_labels()
-        fig.legend(handles, labels, loc="outside lower center", ncol=min(3, len(labels)),
-                   fontsize="small")
-        fig.suptitle(note, fontsize=args.fig_font_size)
-        # Resolve the original four-panel layout before hiding diagnostics.
-        # Freeze it so the remaining axes keep their positions and aspect ratios.
-        fig.canvas.draw()
-        bounds = fig.get_tightbbox(fig.canvas.get_renderer()).padded(.1)
-        fig.set_layout_engine("none")
-        for ax, spec in zip(axes.flat, specs):
-            if spec[0] in hidden_keys:
-                ax.set_visible(False)
-        for ext in args.fig_format:
-            fig.savefig(outdir / f"{name}.{ext}", dpi=args.fig_dpi, bbox_inches=bounds)
-        plt.close(fig)
+            save_panel(fig, ax, f"{name}_{suffix}")
 
     panels("01_times", [
-        ("t", "Batch processing time", r"$T_p(N)$ [s]", True),
-        ("t_per_tx", "Processing time per transaction", r"$T_p(N)/N$ [s/tx]", True),
-        ("throughput", "Equivalent phase throughput", r"$\Lambda_p(N)=N/T_p(N)$ [tx/s]", True),
-        ("eta", "Throughput elasticity", r"$\gamma_{\Lambda,p}(N)=d\ln\Lambda_p/d\ln N$", False),
-    ], "Measured phase p: time, throughput and batching gain\nTime shading: +/- 1 SD; phase throughput is not system throughput")
+        ("a_batch_time", "t", r"$T_p(N)$ [s]", True),
+        ("c_throughput", "throughput", r"$\Lambda_p(N)=N/T_p(N)$ [tx/s]", True),
+        ("d_throughput_elasticity", "eta", r"$\gamma_{\Lambda,p}(N)=d\ln\Lambda_p/d\ln N$", False),
+    ])
     panels("02_work_resources", [
-        ("w", "Total CPU work", r"$W_{\mathrm{CPU},p}(N)$ [core s]", True),
-        ("w_per_tx", "Mean CPU work per transaction", r"$\bar W_{\mathrm{CPU},p}(N)=W_{\mathrm{CPU},p}(N)/N$ [core s/tx]", True),
-        ("rss", "Peak memory occupancy", r"$M_p^{\mathrm{peak}}(N)$ [bytes]", True),
-        ("rss_per_tx", "Mean peak memory per transaction", r"$M_p^{\mathrm{peak}}(N)/N$ [bytes/tx]", True),
-    ], "CPU work and memory occupancy per phase p\nCPU shading: +/- 1 SD; memory: mean of repetition peaks")
+        ("a_cpu_batch", "w", "CPU work [core s]", True),
+        ("b_cpu_per_tx", "w_per_tx", "CPU work [core s/tx]", True),
+        ("c_ram_batch", "rss", "Peak RAM [bytes]", True),
+        ("d_ram_per_tx", "rss_per_tx", "Peak RAM [bytes/tx]", True),
+    ])
+    proving = [s for s in series if s["phase"] == "prove"
+               and s["prover"] in ("rapidsnark", "snarkjs")]
+    for suffix, cpu_key, ram_key, cpu_label, ram_label in [
+        ("batch", "w", "rss", "CPU work [core s]", "Peak RAM [bytes]"),
+        ("per_tx", "w_per_tx", "rss_per_tx", "CPU work [core s/tx]", "Peak RAM [bytes/tx]"),
+        ("elasticity", "xi_w", "xi_ram", r"Amortization elasticity $\xi$", None),
+    ]:
+        if not proving:
+            break
+        fig, ax = new_panel()
+        ax.set_xscale("log", base=2)
+        ax.set(xlabel=r"Batch size $N$ [tx]", ylabel=cpu_label)
+        ram_ax = ax
+        if ram_label:
+            ram_ax = ax.twinx()
+            ax.set_yscale("log")
+            ram_ax.set_yscale("log")
+            ram_ax.set_ylabel(ram_label)
+            ram_ax.grid(False)
+        for s in proving:
+            prover = s["prover"]
+            color = COLORS[prover]
+            ax.plot(s["n"], s[cpu_key], color=color, marker="o", markersize=3,
+                    label=f"{prover} CPU")
+            ram_ax.plot(s["n"], s[ram_key], color=color, linestyle="--", marker="D",
+                        markersize=3, markerfacecolor="white", label=f"{prover} RAM")
+            if ram_label:
+                sd = s["cpu_sd"] / s["n"] if cpu_key == "w_per_tx" else s["cpu_sd"]
+                lower = s[cpu_key] - sd
+                ax.fill_between(s["n"], np.where(lower > 0, lower, np.nan),
+                                s[cpu_key] + sd, color=color, alpha=.12)
+        if suffix == "elasticity":
+            shade_regimes(ax, "comparison")
+        save_panel(fig, ax, f"02_proving_resources_{suffix}")
+
     panels("03_elasticities", [
-        ("xi_w", "CPU work and amortization", r"$\xi_{\mathrm{CPU},p}=1-\gamma_{\mathrm{CPU},p}$", False),
-        ("xi_ram", "RAM occupancy and amortization", r"$\xi_{\mathrm{RAM},p}=1-\gamma_{\mathrm{RAM},p}$", False),
-        ("eta", "Throughput and amortization", r"$\gamma_{\Lambda,p}=d\ln\Lambda_p/d\ln N$", False),
-        ("eta_r", "CPU utilization correction", r"$d\ln R_{\mathrm{eff},p}/d\ln N$", False),
-    ], "Resource amortization and throughput gain (dimensionless)\nHigher on the left axis = greater batching gain; right axes = 1 - left axes",
-           reference=0, hidden_keys=("eta_r",))
+        ("a_cpu", "xi_w", r"$\xi_{\mathrm{CPU},p}=1-\gamma_{\mathrm{CPU},p}$", False),
+        ("b_ram", "xi_ram", r"$\xi_{\mathrm{RAM},p}=1-\gamma_{\mathrm{RAM},p}$", False),
+        ("c_throughput", "eta", r"$\gamma_{\Lambda,p}=d\ln\Lambda_p/d\ln N$", False),
+    ])
 
     # Compare independently measured CPU work and phase wall time. Their
     # elasticities need not coincide when observed utilization varies with N.
     comparison = sorted(series, key=lambda s: (s["phase"] != "prove",
                                                s["phase"] == "env", s["prover"]))
-    fig, axes = plt.subplots(2, 2, figsize=(args.fig_width, args.fig_width * .78),
-                             layout="constrained")
     finite = np.concatenate([s[key][np.isfinite(s[key])]
                              for s in comparison for key in ("xi_w", "xi_ram", "eta")])
     limits = (min(0., finite.min()), max(0., finite.max())) if finite.size else (-.1, 1.)
-    for index, ax in enumerate(axes.flat):
+    for s in comparison:
+        fig, ax = new_panel()
         ax.set_xscale("log", base=2)
         ax.set(xlabel=r"Batch size $N$ [tx]", ylabel="Elasticity (dimensionless)",
                ylim=limits)
-        if index >= len(comparison):
-            continue
-        s = comparison[index]
-        name = f"{s['prover']}/{s['phase']}" if s["prover"] else s["phase"]
-        ax.set_title(f"({chr(97 + index)}) {name}", loc="left")
         ax.plot(s["n"], s["xi_w"], color="#0072B2", linestyle="-",
                 marker="o", markersize=3,
                 label=r"CPU amortization $\xi_{\mathrm{CPU},p}=1-\gamma_{\mathrm{CPU},p}$")
@@ -325,20 +350,8 @@ def figures(series, outdir, args):
                 marker="^", markersize=3,
                 label=r"RAM occupancy amortization $\xi_{\mathrm{RAM},p}=1-\gamma_{\mathrm{RAM},p}$")
         shade_regimes(ax, "comparison")
-    handles, labels = axes.flat[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="outside lower center", ncol=1, fontsize="small")
-    fig.suptitle("CPU and RAM amortization versus phase throughput elasticity\n" +
-                 r"$\gamma_{\Lambda,p}=d\ln\Lambda_p/d\ln N$; RAM occupancy amortization need not equal throughput elasticity",
-                 fontsize=args.fig_font_size)
-    fig.canvas.draw()
-    bounds = fig.get_tightbbox(fig.canvas.get_renderer()).padded(.1)
-    fig.set_layout_engine("none")
-    for ax in list(axes.flat)[len(comparison):]:
-        ax.set_visible(False)
-    for ext in args.fig_format:
-        fig.savefig(outdir / f"04_amortization_vs_throughput.{ext}",
-                    dpi=args.fig_dpi, bbox_inches=bounds)
-    plt.close(fig)
+        name = "_".join(filter(None, (s["phase"], s["prover"])))
+        save_panel(fig, ax, f"04_amortization_vs_throughput_{name}", columns=1)
 
 
 def report(series, manifest, args, optima):
@@ -381,13 +394,13 @@ def report(series, manifest, args, optima):
              "sont exportés ; aucune incertitude de dérivée n'est estimée. Un passage "
              "ponctuel de gamma par 1 ne démontre ni plateau ni optimum global.", "",
              "## Figures et tables", "",
-             "- `01_times` : temps T_p, temps/transaction, débit équivalent Lambda_p et élasticité du débit gamma_Lambda,p.",
-             "- `02_work_resources` : travail CPU (A), travail/transaction (B), moyenne des pics mémoire par batch (C) et par transaction (D).",
+             "- `01_times` : temps par batch T_p (A), débit équivalent Lambda_p (C) et élasticité (D) du débit gamma_Lambda,p.",
+             "- `02_work_resources` : travail CPU par batch (A) et par transaction (B), moyenne des pics mémoire par batch (C) et par transaction (D).",
              "Le panneau 02.D divise la moyenne des pics RSS par N : il décrit une occupation mémoire normalisée par transaction, pas une mesure de mémoire propre à chaque transaction ni un travail cumulatif.",
-             "- `03_elasticities` : A amortissement CPU, B amortissement de l'occupation RAM, C élasticité du débit ; emplacement D vide. A et B : xi à gauche, gamma = 1 - xi à droite. C : gamma_Lambda,p à gauche, gamma_T,p = d ln T_p / d ln N = 1 - gamma_Lambda,p à droite. Les axes gauches croissent tous vers le haut : plus haut signifie un gain relatif plus grand, vert au-dessus de zéro et orange en dessous. Les axes droits sont inversés (0 à gauche = 1 à droite ; 1 à gauche = 0 à droite).",
+             "- `03_elasticities` : A amortissement CPU, B amortissement de l'occupation RAM, C élasticité du débit. A et B : xi à gauche, gamma = 1 - xi à droite. C : gamma_Lambda,p à gauche, gamma_T,p = d ln T_p / d ln N = 1 - gamma_Lambda,p à droite. Les axes gauches croissent tous vers le haut : plus haut signifie un gain relatif plus grand, vert au-dessus de zéro et orange en dessous. Les axes droits sont inversés (0 à gauche = 1 à droite ; 1 à gauche = 0 à droite).",
              "Pour la RAM, gamma_RAM,p = d ln M_p^peak / d ln N et xi_RAM,p = -d ln(M_p^peak/N) / d ln N. Cet amortissement décrit la diminution de l'occupation mémoire normalisée par transaction ; il n'est pas automatiquement égal à l'élasticité du débit.",
-             "- `04_amortization_vs_throughput` : comparaison de xi_CPU,p, xi_RAM,p et gamma_Lambda,p dans un panneau par prover et un pour verify ; mêmes échelles pour tous les panneaux. Le setup occupe le quatrième panneau si env est demandé.",
-             "La grille 2 × 2 et les proportions des panneaux sont conservées ; les panneaux restants ne sont pas étirés.",
+             "- `04_amortization_vs_throughput` : comparaison de xi_CPU,p, xi_RAM,p et gamma_Lambda,p dans un panneau par prover et un pour verify ; mêmes échelles pour tous les panneaux. Le setup possède son propre fichier si env est demandé.",
+             "Chaque graphique est exporté individuellement dans le sous-dossier panels/.",
              "- `exp1.csv` : toutes les grandeurs par phase, prover et taille.",
              "- `observed_optima.csv` : maximum du débit par phase parmi les tailles mesurées admissibles.",
              "- `circuits.csv` : contraintes et tailles d'artefacts du manifeste (descripteurs, pas travail CPU ni volume DA publié).", "",
@@ -486,7 +499,7 @@ def build_parser():
     parser.add_argument("--ram-budget", type=float, help="Budget mémoire explicite en GB décimaux")
     parser.add_argument("--fig-format", nargs="+", choices=["png", "pdf", "svg"], default=["png", "pdf"])
     parser.add_argument("--fig-dpi", type=int, default=300)
-    parser.add_argument("--fig-width", type=float, default=8.5)
+    parser.add_argument("--fig-width", type=float, default=3.5, help="Largeur de chaque graphique en pouces")
     parser.add_argument("--fig-font-size", type=float, default=8)
     parser.add_argument("--no-figures", action="store_true")
     return parser

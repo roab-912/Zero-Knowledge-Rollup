@@ -1,0 +1,813 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{multirow}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{verbatim}
+\usepackage{euscript}
+\usepackage{mathrsfs}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, fit}
+\usepackage{subcaption}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+\begin{document}
+
+\title{Modeling Batch Scalability in Ethereum Rollups: Amortization, Bottlenecks, and Optimal Batch Size}
+
+\author{
+\IEEEauthorblockN{Remi BARBIER}
+    \IEEEauthorblockA{
+        \textit{IMT Atlantique, Brest, France} \\
+        \textit{MADNESS Team, LAB-STICC Laboratory}\\
+        fistName.FamilyName@imt-atlantique.fr
+    }\and 
+    \IEEEauthorblockN{Francoise SAILHAN}
+    \IEEEauthorblockA{
+        \textit{IMT Atlantique, Brest, France} \\
+        \textit{MADNESS Team, LAB-STICC Laboratory}\\
+        fistName.FamilyName@imt-atlantique.fr
+    }
+}
+
+\maketitle
+
+\begin{abstract}
+% Ethereum rollups process transactions in groups called batches. A larger batch spreads the work of starting a batch across more transactions, but it can also make proof generation or data publication more demanding. When does increasing batch size actually raise the number of transactions processed per second? We model the work that each batch imposes on each resource and the interval at which batches are released. Together these quantities give an upper bound on sustained throughput, attainable when the schedule provides sufficient overlap between batches. When one resource limits throughput, the answer depends on a simple comparison: adding transactions helps while their marginal work on that resource is below the current average work per transaction. The limiting resource can change with batch size, so a reduction in computing work per transaction can coexist with a throughput plateau set by publication bandwidth. For a limiting workload with fixed, linear, and superlinear terms, we derive the batch size at which throughput peaks and show how to select an admissible integer size. The framework identifies which workload and capacity measurements are needed to decide whether a rollup would benefit from larger batches, a faster resource, or a different release cadence.
+\end{abstract}
+
+\section{Introduction}
+
+\section{Background and Related Work}
+
+\section{Theory of Batch Scalability}
+\label{sec:theory-batch-scalability}
+
+An Ethereum rollup executes transactions outside Ethereum's base layer and publishes data to Ethereum so that others can reconstruct the rollup state. A validity rollup also submits a cryptographic proof that the new state follows from the previous state under the execution rules. Ethereum can check this proof without repeating every transaction~\cite{eth-zk}. Consider a rollup operator choosing how many transactions to group in a batch. If starting a proving job takes the same work for 100 transactions as for 50, doubling the batch halves that startup work per transaction. Yet if the batch also contains twice as many bytes to publish, the publication interface must still carry the same number of bytes per transaction. Which effect determines how many transactions the rollup can process per second?
+
+We study \emph{sustained throughput}: the number of transactions completed per unit time over a long sequence of batches, given enough transactions to keep the workflow supplied. This objective differs from minimizing the time one transaction waits for its batch to fill or the fee paid to publish it. For example, Crapis et al.\ analyze the trade-off between publication cost and waiting for enough transactions to fill a data blob~\cite{crapis4844}. Here the decision is whether a larger batch can raise processing capacity at a specified transaction mix, resource allocation, and release policy. We first identify which batch sizes satisfy the constraints, then derive their throughput bound, and finally determine when that bound rises, plateaus, or peaks.
+
+\subsection{From a Rollup Batch to Resource Work}
+\label{subsec:batch-work-resource-model}
+
+Let $N\geq 1$ be the integer number of transactions in a batch. Hold the type and ordering rule of the transactions, the implementation, and its resource allocation fixed as $N$ varies. Let $\chi$ be the finite, nonempty set of resources used by that workflow. A \emph{phase} such as proving is a step in the workflow. A \emph{resource} supplies work to one or more steps. If proving and another step share the same processor allocation, their CPU demands must be added before applying the capacity bound.
+
+For each resource $x\in\chi$, let $W_x(N)>0$ denote total work per batch and $R_x^{\mathrm{phys}}>0$ the amount of that work the resource can supply per second. Both are deterministic in the model, and the capacity is constant across batch sizes within a configuration. We write
+\[
+ W_x(N)=W_{x,0}+W_{x,v}(N),\qquad
+ T_x(N)=\frac{W_x(N)}{R_x^{\mathrm{phys}}}.
+\]
+The nonnegative terms $W_{x,0}$ and $W_{x,v}(N)$ describe work incurred once per batch and work that depends on its contents, respectively. The latter can include interactions among transactions. Although CPU work can be counted in core-seconds and publication work in bytes, both ratios $T_x$ are in seconds per batch. Each ratio is the service time the batch demands at the specified capacity. Peak memory measures how many bytes must fit at once. It enters as a separate constraint (peak bytes $\leq$ available bytes). Memory traffic, by contrast, counts bytes transferred over the whole batch and can be paired with a bandwidth in bytes per second.
+
+\emph{Running example.} Consider an illustrative two-resource workflow. One allocated CPU core starts each batch with 40 core-ms of work and uses another 0.2 core-ms per transaction. Each transaction also contributes 60 bytes to an interface that can publish 100,000 bytes/s. The resulting service demands, both in milliseconds, are
+\[
+ T_{\mathrm{cpu}}(N)=40+0.2N,\qquad T_{\mathrm{pub}}(N)=0.6N.
+\]
+These values describe a hypothetical configuration. We use them throughout to show how the same equations support different operating decisions.
+
+\subsection{Which Batch Sizes Are Admissible?}
+\label{subsec:physical-protocol-capacities}
+
+A protocol rule can limit the work allowed in a batch, for example by limiting the data it can carry under a given publication policy. Let $K_x^{\mathrm{prot}}$ be the allowance expressed in the units of $W_x$, with $+\infty$ for an unconstrained resource. If the underlying rule is per block or per publication, translating it into a per-batch allowance requires specifying how much of that unit the batch can use. Separately, an operator may set a fixed \emph{service budget} $D>0$ seconds per batch for each resource. Keeping $D$ distinct from the actual release interval $\Delta(N)$ allows the same hardware to be studied under different release policies.
+
+Protocol admissibility requires $W_x(N)\leq K_x^{\mathrm{prot}}$ for every $x$. Meeting the service budget also requires $T_x(N)\leq D$ for every $x$. Thus an integer $N\geq1$ belongs to the admissible domain $\mathcal D(D)$ precisely when, for every $x\in\chi$,
+\[
+ W_x(N)\leq\min\{K_x^{\mathrm{prot}},R_x^{\mathrm{phys}}D\}.
+\]
+Without a service budget, only the protocol inequalities apply. A hardware rate alone sets a processing time. It yields a size ceiling once a time allowance is specified.
+
+Assume total work is nondecreasing with integer batch size for each resource. Each constraint then admits a consecutive range starting at one, if it admits any size at all. Let $N_{\max}^{\mathrm{prot}}$ and $N_{\max}^{\mathrm{phys}}(D)$ denote the respective largest sizes satisfying all protocol inequalities and all service-budget inequalities. Use zero for an empty range and $+\infty$ for an unbounded range. Their minimum is the combined ceiling $N_{\max}(D)$. The smaller ceiling identifies the constraint family that excludes the next integer size. Equal finite positive ceilings mean both families exclude that next size, even if their remaining margins at the last admissible size differ.
+
+In the example, a per-batch allowance of 12,000 bytes permits 200 transactions. With $D=90$ ms the CPU permits 250 and the publication interface permits 150. The combined ceiling is therefore 150. Every batch through size 150 meets both resource budgets, although completing all phases of one batch can take longer than 90 ms.
+
+\subsection{From Resource Times to Sustained Throughput}
+\label{subsec:unified-throughput-law}
+
+Suppose an implementation completes $q$ batches per second in the long run. Resource $x$ must supply $qW_x(N)$ units of work per second, so $qW_x(N)\leq R_x^{\mathrm{phys}}$. Applying this work-conservation argument to every resource gives the classical bottleneck bound~\cite{denningbuzen}, here expressed in transactions per second:
+\[
+ \tau(N)=\max_{x\in\chi} T_x(N),\qquad
+ \Lambda_{\mathrm{svc}}^{\mathrm{impl}}(N)\leq
+ \underbrace{\frac{N}{\tau(N)}}_{\displaystyle\Lambda_{\mathrm{svc}}(N)} .
+\]
+The largest resource demand $\tau$ bounds the spacing between completed batches \emph{on average}. A pipeline can publish one batch while the CPU works on the next. At $N=50$ the two demands are 50 and 30 ms. If each batch goes through both stages in sequence, its processing latency is 80 ms in the absence of waiting. With distinct resources and full overlap across batches, the pipeline can nevertheless complete one batch every 50 ms after it fills, or 1,000 transactions/s. If the implementation serializes entire batches, the same work takes 80 ms per completion. The corresponding rate is 625 transactions/s. The gap between the two rates is a scheduling effect.
+
+Let $\Delta(N)>0$ be the interval between successive releases of batches for processing. The release policy supplies $N/\Delta(N)$ transactions per second. Combining this with the service bound gives the ideal output rate
+\begin{equation}
+ \boxed{\Lambda(N)=\frac{N}{\max\{\Delta(N),\tau(N)\}}.}
+ \label{eq:ideal-batch-throughput}
+\end{equation}
+This is an upper bound on implemented throughput. Equality requires a schedule that sustains the slower of the release and service rates, including sufficient overlap when resource service is limiting. If $\Delta(N)>\tau(N)$, releases set the ideal rate and some service capacity is idle. If $\Delta(N)<\tau(N)$, scheduled releases exceed even ideal service capacity. Sustaining these arrivals would grow a queue unless admission is throttled.
+
+Two policies give different answers to the batch-sizing question. With a fixed release interval $\Delta_0$ and a matching service budget $D=\Delta_0$, ideal throughput is $N/\Delta_0$ throughout $\mathcal D(\Delta_0)$. In the example, releasing 50 transactions every 90 ms gives about 556 transactions/s, despite a service bound of 1,000. With \emph{service-matched release}, $\Delta(N)=\tau(N)$, the ideal output equals service capacity for every admissible size. The rest of the analysis identifies what determines that capacity.
+
+\subsection{Identifying the Bottleneck and Its Transitions}
+\label{subsec:bottleneck-index-transitions}
+
+A bottleneck at size $N$ is any resource $x^\star$ with $T_{x^\star}(N)=\tau(N)$. Several resources can tie. To compare resources measured in different work units, define
+\[
+ B_x(N)=\frac{T_x(N)}{\tau(N)},\qquad H_x(N)=1-B_x(N).
+\]
+The index $B_x$ lies in $(0,1]$ and equals one for every bottleneck. $H_x$ is the fraction of the ideal service interval left over after supplying that resource's demand. At $N=50$ the publication interface has $B_{\mathrm{pub}}=30/50=0.6$. At the slower release cadence of 90 ms, its average fraction of capacity consumed is instead $30/90$. Thus interpreting $B_x$ as utilization requires operation at the ideal service rate.
+
+A change in batch size can change which resource to improve. In the example the CPU and publication service times are equal when $40+0.2N=0.6N$, or $N=100$. Below 100, CPU startup work makes the CPU limiting. Above 100, publication takes longer and caps service throughput at $100{,}000/60\simeq1{,}667$ transactions/s. Reducing CPU work at $N=150$ would save computing capacity while leaving this throughput ceiling in place.
+
+In general, solving $T_x(N)=T_y(N)$ finds a candidate crossing. A bottleneck switches from $x$ to $y$ only if the two times attain the global maximum at the crossing and dominance passes from one to the other on its two sides. Equality below a slower third resource, tangential contact, and a persistent tie have different consequences. A switch can also lie between consecutive integer sizes. At fixed $N$, varying only the capacity of $x$ gives the pairwise equality threshold
+\[
+ R_{x\mid y}^{\mathrm{crit}}(N)
+   = R_y^{\mathrm{phys}}\frac{W_x(N)}{W_y(N)}.
+\]
+Below this value $x$ takes longer than $y$ and above it $y$ takes longer than $x$. The same global-maximum check determines whether this resource upgrade changes the system bottleneck.
+
+% Addition III-D
+\paragraph{Optional extension: choosing a resource allocation.}
+Let $u$ be a feasible allocation with cost $C(u)\leq C_0$. At fixed $N$,
+assume it changes only the rates $R_x(u)>0$. Under service-matched
+release, choose an allocation that minimizes
+\[
+  \tau(N,u)=\max_{x\in\chi} W_x(N)/R_x(u).
+\]
+Check the service budget at each allocation. For example, at $N=150$ the
+CPU needs 70 ms and publication needs 90 ms. Adding CPU alone gives no
+throughput gain. Holding the CPU fixed, raising publication bandwidth to
+$9{,}000/0.070\simeq128{,}571$ bytes/s brings both times to 70 ms.
+Beyond that point the CPU limits throughput. If the upgrade takes
+capacity away from another resource, recompute both times.
+LAMB adjusts the update scale separately for each network
+layer~\cite{lamb}. Here the reason to adjust a particular resource comes
+from its service time and the cost of the allocation.
+
+\subsection{Batch Amortization and Throughput Elasticity}
+\label{subsec:batch-amortization-law}
+
+For resource $x$, the average work per transaction is $\bar W_x(N)=W_x(N)/N$. At constant capacity the throughput it could support on its own is
+\[
+ \Lambda_x(N)=\frac{NR_x^{\mathrm{phys}}}{W_x(N)}
+             =\frac{R_x^{\mathrm{phys}}}{\bar W_x(N)}.
+\]
+This inverse relationship gives a direct test at integer sizes. For example, doubling a batch improves the resource rate precisely when total work less than doubles. To quantify the size of a local gain, assume the positive workloads have continuously differentiable extensions to real $N\geq1$. Derivatives describe the chosen workload model between integer sizes.
+
+The workload elasticity $\gamma_x$ is the local percentage change in work per one percent change in batch size. Define the amortization elasticity $\xi_x$ by
+\[
+ \gamma_x(N)=\frac{d\ln W_x}{d\ln N}=\frac{NW'_x(N)}{W_x(N)},
+ \qquad \xi_x(N)=1-\gamma_x(N).
+\]
+Taking logarithms of $\bar W_x=W_x/N$ and $\Lambda_x=R_x^{\mathrm{phys}}/\bar W_x$ gives
+\begin{equation}
+ \boxed{\xi_x=-\frac{d\ln\bar W_x}{d\ln N}
+              =\frac{d\ln\Lambda_x}{d\ln N}.}
+ \label{eq:resource-amortization}
+\end{equation}
+For example, $\gamma_x=0.7$ means that a small 1\% increase in size raises total work by approximately 0.7\%. Average work falls by approximately 0.3\% and the resource rate rises by the same percentage. An isolated phase can use several resources and can use different degrees of parallelism at different batch sizes. Applying~\eqref{eq:resource-amortization} to its elapsed time requires establishing which resource limits the phase and whether its available rate is attained.
+
+% Addition III-E
+\paragraph{From CPU work to elapsed phase time.}
+For a phase $p$, write $T_p$ for elapsed time and $W_{\mathrm{CPU},p}$ for
+cumulative CPU work. The average number of cores used during the phase is
+$R_{\mathrm{eff},p}=W_{\mathrm{CPU},p}/T_p$. Since
+$\Lambda_p=N/T_p=R_{\mathrm{eff},p}/(W_{\mathrm{CPU},p}/N)$, taking
+logarithmic derivatives gives
+\begin{equation}
+ \frac{d\ln\Lambda_p}{d\ln N}
+ =\xi_{\mathrm{CPU},p}+\frac{d\ln R_{\mathrm{eff},p}}{d\ln N}.
+ \label{eq:theory-phase-decomposition}
+\end{equation}
+The first term measures savings in CPU work per transaction. The second
+measures the change in observed concurrency. For example,
+\texttt{snarkjs} uses less CPU work per transaction at 8192 than at 4096,
+yet phase throughput falls because the reduction in observed concurrency
+outweighs that saving. The identity describes the difference without
+identifying what caused the concurrency to fall. McCandlish et
+al.~\cite{mccandlish} make a related distinction between total training
+work and sequential training steps.
+
+If $x^\star$ is the unique bottleneck in a neighborhood, then $\Lambda_{\mathrm{svc}}=\Lambda_{x^\star}$ there. Hence $d\ln\Lambda_{\mathrm{svc}}/d\ln N=\xi_{x^\star}$. The same identity holds for ideal output when service sets the output rate throughout that neighborhood. Where releases strictly limit output and $\Delta$ is differentiable, the output elasticity is instead $1-d\ln\Delta/d\ln N$, obtained from $N/\Delta(N)$. At a switch, examine the active expressions on both sides because their slopes can differ.
+
+\subsection{When Does a Larger Batch Help?}
+\label{subsec:batch-scaling-regimes}
+
+The sign of the throughput gain has a simple interpretation. $W'_x(N)$ is the marginal work needed to increase batch size, and $W_x(N)/N$ is the average already spent per transaction. Since $\gamma_x$ is their ratio, adding work below the current average brings the average down. Table~\ref{tab:batch-scaling-regimes} gives all three cases. Its terms describe local growth around a given size. The service rate inherits the indicated direction wherever $x$ remains the bottleneck.
+
+\begin{table}[t]
+ \centering
+ \caption{Local effect of increasing batch size at fixed resource capacity.}
+ \label{tab:batch-scaling-regimes}
+ \small
+ \begin{tabular}{@{}lccc@{}}
+ \toprule
+ Work growth & $\gamma_x$ & Mean work/tx & Resource rate\\
+ \midrule
+ Sublinear   & $<1$ & Falls & Rises\\
+ Linear      & $=1$ & Stationary & Stationary\\
+ Superlinear & $>1$ & Rises & Falls\\
+ \bottomrule
+ \end{tabular}
+\end{table}
+
+For example, an affine workload $W_x(N)=W_{x,0}+w_xN$ with $W_{x,0},w_x>0$ gives $\xi_x=W_{x,0}/(W_{x,0}+w_xN)$. The elasticity is exactly the fraction of work due to fixed overhead. Every increase in size helps this resource, but the gain shrinks as its throughput approaches $R_x^{\mathrm{phys}}/w_x$. In the single-resource case, a finite admissible ceiling then selects the largest admissible batch. This affine model also describes the CPU in the running example. Its service demand per transaction keeps falling even after publication takes over at $N=100$. The publication workload is proportional to $N$, so the combined service bound has a plateau from 100 through the admissible ceiling of 150. On this domain every size from 100 to 150 maximizes service capacity. Under the fixed 90-ms release policy only 150 maximizes ideal output. The workload and hardware are the same in both decisions.
+
+% Addition III-F
+\paragraph{A characteristic size for amortization.}
+For the affine workload above, define $N_{1/2,x}=W_{x,0}/w_x$.
+At this continuous size, fixed work equals variable work, the resource
+rate reaches half its asymptotic value $R_x^{\mathrm{phys}}/w_x$, and
+$\xi_x=1/2$. In the example, $N_{1/2,\mathrm{cpu}}=40/0.2=200$.
+Publication already takes over at 100, and the admissible range ends at
+150. A characteristic size for one resource can therefore lie beyond the
+range in which that resource determines throughput.
+McCandlish et al.~\cite{mccandlish} estimate a critical training batch
+size from gradient noise. The rollup scale here follows directly from the
+fixed and per-transaction work.
+
+At a single size, $\gamma_x=1$ implies a zero derivative. A plateau requires this equality over an interval, in which case integrating $W'_x/W_x=1/N$ gives $W_x=c_xN$ for a constant $c_x>0$. A stationary point can also be the peak between a region of gains and a region of losses, as the following workload illustrates.
+
+\subsection{When Is There a Finite Optimal Batch Size?}
+\label{subsec:finite-optimal-batch-size}
+
+The operating decision is to maximize $\Lambda(N)$ over the nonempty set $\mathcal D$ of admissible integers. With a finite ceiling $N_{\max}$ at least one maximizer exists. On an unbounded domain an increasing rate can approach a limit without attaining it, as in the affine example for a single resource. We now ask when the workload itself selects a finite peak.
+
+Assume service-matched release and a resource $x^\star$ that remains limiting throughout the domain under consideration. Write $W$ for its workload and $R$ for its fixed capacity. Maximizing $NR/W(N)$ is equivalent to minimizing $W(N)/N$. At a differentiable interior optimum $N_0$ the marginal and average work must agree:
+\[
+ W'(N_0)=\frac{W(N_0)}{N_0}.
+\]
+Writing $W=W_0+W_v$ gives $W_0=N_0W'_v(N_0)-W_v(N_0)$. This equality locates stationary points. To establish a unique maximum it suffices that marginal work be below average throughout the domain to the left and above average throughout the domain to the right.
+
+Consider a fixed overhead, a constant amount of work per transaction, and an additional term that grows faster than batch size:
+\[
+ W(N)=W_0+wN+aN^p %,
+ % \quad W_0>0,\quad w\geq0,\quad a>0,\quad p>1.
+\]
+\[
+ W_0>0,\quad w\geq0,\quad a>0,\quad p>1.
+\]
+Dividing by $N$ exposes the trade-off. The fixed contribution $W_0/N$ falls, the linear contribution $w$ stays constant, and the additional work per transaction $aN^{p-1}$ rises. The derivative of average work has the sign of $(p-1)aN^p-W_0$. This expression increases strictly from negative to positive on $N>0$, so the unconstrained continuous peak is unique and occurs at
+\begin{equation}
+ \boxed{N_0=\left(\frac{W_0}{(p-1)a}\right)^{1/p}.}
+ \label{eq:continuous-batch-optimum}
+\end{equation}
+A larger fixed overhead moves the peak to a larger size because more transactions can share it. Increasing $a$ moves the peak to a smaller size. The linear cost and the resource rate affect the throughput attained at the peak. They drop out of its location under the fixed-bottleneck assumption, although changing them can move a feasibility boundary or change which resource limits the system.
+
+To select a size that can actually be deployed, restrict $N_0$ to the admissible range and compare the two neighboring integers:
+\[
+ \widehat N=\min\{N_{\max},\max\{1,N_0\}\},\qquad
+ \mathcal C=\{\lfloor\widehat N\rfloor,\lceil\widehat N\rceil\},
+\]
+\[
+ N^\star\in\operatorname*{arg\,max}_{N\in\mathcal C}\Lambda(N).
+\]
+This comparison is sufficient because the rate rises on one side of the continuous peak and falls on the other. If a different resource or the release policy takes over, maximize the corresponding active expression in each region and compare admissible integers near its peaks, its boundaries, and the switches. Direct evaluation of~\eqref{eq:ideal-batch-throughput} over a finite admissible set also gives the optimum and retains ties.
+
+% Addition III-G: sizing for a target
+\paragraph{Smallest batch that reaches a throughput target.}
+Suppose $\Lambda$ attains its maximum $\Lambda^\star$ on $\mathcal D$.
+For a tolerated relative loss $0\leq\varepsilon<1$, define
+\[
+ \mathcal S_\varepsilon=\{N\in\mathcal D:\Lambda(N)\geq
+ (1-\varepsilon)\Lambda^\star\},
+\]
+\[
+ N_\varepsilon=\min\mathcal S_\varepsilon .
+\]
+Take $\varepsilon=0.05$. Under service-matched release the maximum in the
+example is $1/0.6$ transactions/ms. On the CPU-limited branch $N\leq100$,
+the target requires $N/(40+0.2N)\geq0.95/0.6$, hence $0.41N\geq38$.
+The smallest integer is 93. With a fixed release interval of 90 ms, the
+maximum is $150/90$ transactions/ms, so $N\geq0.95\times150=142.5$
+and the smallest integer is 143. The notion of a useful batch size
+in~\cite{mccandlish} thus leads to a concrete question for the rollup:
+which size first reaches the operator's target under its release policy?
+
+% Addition III-G: tie-breaking
+\paragraph{Choosing among sizes that meet the target.}
+Given a secondary cost $J(N)$, minimize it over $\mathcal S_\varepsilon$.
+With $\varepsilon=0$ and service-matched release, all integers from 100
+through 150 maximize throughput. On this plateau, choosing
+$J(N)=\tau(N)=0.6N$ ms selects 100 and gives a 60 ms service interval.
+Choosing CPU work per transaction, $J(N)=40/N+0.2$ core-ms, selects
+150 and gives about 0.467 core-ms per transaction. Both choices achieve
+the same throughput. You et al.~\cite{limit} likewise evaluate large
+training batches against multiple criteria, including optimization and
+generalization.
+
+In a rollup deployment the inputs to this decision are the per-batch work of each shared resource, its sustained capacity, the applicable publication limits, and the release cadence. They distinguish three interventions in concrete terms: increasing batch size spreads work that recurs once per batch, increasing the capacity of a limiting resource raises its service bound, and shortening the release interval uses capacity left idle by the policy. Which intervention raises completed transactions per second depends on the constraint that is active at the proposed operating point and on the overlap the implementation can sustain.
+
+% Addition III-G: adaptive policy
+\paragraph{Optional extension: adapting the batch size between periods.}
+AdaBatch changes both batch size and learning rate during
+training~\cite{adabatch}. In the rollup the two decisions are batch size
+and release interval. Let $k$ denote a period long enough that the mix,
+resource rates and release policy can be treated as fixed. Use those
+inputs to compute $\mathcal D_k$, $\tau_k(N)$ and
+$\Lambda_k(N)=N/\max\{\Delta_k(N),\tau_k(N)\}$. Apply the same target
+rule within that period, then release batches of size $N_{\varepsilon,k}$
+at interval $\Delta_k(N_{\varepsilon,k})$.
+
+For example, suppose publication bandwidth halves while $D=90$ ms and
+release is service-matched. Publication now takes $1.2N$ ms, so the
+admissible ceiling falls to 75. The new maximum is $1/1.2$
+transactions/ms. On the CPU-limited branch, the 95\% target becomes
+$N/(40+0.2N)\geq0.95/1.2$. The smallest size is now 38 instead of 93,
+and its release interval is $\max\{47.6,45.6\}=47.6$ ms. This rule
+assumes enough transactions in each period and negligible transition
+costs between periods.
+
+\section{Experimental Evaluation}
+\label{sec:experimental-evaluation}
+
+We examine how the quantities introduced in
+Section~III relate to measured proof-generation and verification behavior.
+The first experiment characterizes scaling over the complete measured
+batch-size grid, providing an empirical reference for subsequent calibration
+and validation. Its objectives are to distinguish reductions in work per
+transaction from increases in phase throughput, assess how these effects
+change with batch size, and identify the best operating points observed in
+the measured domain. Experiment 3 extends the measurements to local
+rollup operations and examines how a change to transaction-pool storage
+affects which stage dominates as the batch grows.
+
+\subsection{Experiment 1: Empirical Scaling over the Complete Measured Grid}
+\label{subsec:exp1}
+
+\subsubsection{Workload and Measurement Protocol}
+
+We analyze proof generation with \texttt{rapidsnark} and \texttt{snarkjs},
+together with local proof verification, for fourteen batch sizes
+\[
+\mathcal{N}_{\mathrm{obs}}
+=\left\{2^k:k=0,\ldots,13\right\}.
+\]
+The benchmark size parameter $N$ denotes the nominal batch transaction count.
+Over this grid, the circuit family contains exactly $154N-1$ constraints,
+from $153$ at $N=1$ to $1\,261\,567$ at $N=8192$.
+The corresponding R1CS artifact grows from $24\,316$ to
+$199\,262\,200$ bytes, whereas serialized proof files remain between
+$705$ and $709$ bytes. These quantities describe the benchmark artifacts;
+they do not measure the data volume published by a rollup.
+
+For each size, the dataset contains ten successful proving repetitions per
+backend. Verification uses the same verifier and pools the successful
+repetitions associated with both backends, giving twenty observations per
+size. This pooling assumes comparable verification conditions. For each
+verification repetition, additive metrics are summed over its recorded
+steps and peak resident memory is aggregated by their maximum before
+pooling. Proving results remain separate by backend.
+
+We use the mean elapsed time $T_p(N)$, cumulative CPU time
+$W_{\mathrm{CPU},p}(N)$ in core-seconds, and mean peak resident memory
+$M_p^{\mathrm{peak}}(N)$ for each measured phase $p$.
+The latter is the mean of repetition peaks, rather than a time-averaged
+memory measurement. Shaded bands for elapsed time and CPU work show one
+population standard deviation across repetitions. The analysis uses all
+available sizes without fitting a workload function. One-time setup is
+excluded from the recurring phase comparison.
+
+\subsubsection{Mapping Measurements to the Model}
+
+The experimental index $p$ identifies a processing phase, whereas $x$ in
+Section~III identifies a physical resource. A phase can consume several
+resources, so its elapsed time cannot directly be equated with a
+resource-specific service time. We define the equivalent phase throughput
+and average CPU work as
+\[
+\Lambda_p(N)=\frac{N}{T_p(N)},
+\qquad
+\bar W_{\mathrm{CPU},p}(N)
+=\frac{W_{\mathrm{CPU},p}(N)}{N}.
+\]
+Here, $\Lambda_p$ is a ratio derived from the mean isolated-phase time,
+rather than a measured steady-state rollup throughput.
+The effective CPU concurrency is
+\[
+R_{\mathrm{eff},p}(N)
+=\frac{W_{\mathrm{CPU},p}(N)}{T_p(N)},
+\]
+expressed in core-seconds per elapsed second. It describes observed CPU
+use over the phase and does not calibrate $R_x^{phys}$.
+
+We estimate logarithmic derivatives from the means on the measured grid.
+For a positive quantity $q_p$, the interior estimate is
+\[
+\widehat{\gamma}_{q,p}(N_i)
+=\frac{
+\ln q_p(N_{i+1})-\ln q_p(N_{i-1})
+}{
+\ln N_{i+1}-\ln N_{i-1}
+}.
+\]
+Because the grid is uniform in $\ln N$, this is the centered difference
+used by the analysis script. Endpoints use first-order one-sided
+differences. We obtain CPU amortization
+$\xi_{\mathrm{CPU},p}=1-\gamma_{\mathrm{CPU},p}$ and phase-throughput
+elasticity $\gamma_{\Lambda,p}=d\ln\Lambda_p/d\ln N$.
+For memory, we use
+\[
+\xi_{\mathrm{RAM},p}
+=-\frac{d\ln(M_p^{\mathrm{peak}}/N)}{d\ln N}.
+\]
+This index describes normalized peak occupancy. Memory occupancy is a
+stock, rather than cumulative work supplied at a rate, and its elasticity
+does not directly imply a throughput elasticity. Finite differences can
+amplify measurement variability, and no uncertainty interval is estimated
+for the derived elasticities.
+
+\subsubsection{Batch Time and Equivalent Phase Throughput}
+
+Figure~\ref{fig:exp1-times} shows a strong reduction in elapsed time per
+transaction at small batch sizes for both provers. For \texttt{rapidsnark},
+batch time increases from $0.192$ to $4.567$~s between $N=1$ and $8192$,
+while equivalent phase throughput increases from $5.22$ to
+$1793.74$~transactions/s. The corresponding time per transaction falls
+from $191.57$ to $0.557$~ms. Throughput increases at every sampled size,
+although its estimated elasticity declines from $0.984$ at $N=1$ to
+$0.107$ at $8192$, indicating diminishing relative gains.
+
+For \texttt{snarkjs}, equivalent throughput increases from
+$1.55$~transactions/s at $N=1$ to its largest observed value,
+$342.75$~transactions/s, at $N=4096$. Doubling the batch to $8192$
+increases elapsed time from $11.950$ to $25.672$~s and reduces the
+derived rate to $319.10$~transactions/s, a $6.9\%$ decrease.
+The endpoint throughput elasticity is correspondingly negative
+($-0.103$).
+
+Verification behaves differently: mean elapsed time remains between
+$0.580$ and $0.602$~s throughout the grid. Equivalent verification
+throughput therefore increases almost proportionally to batch size,
+reaching $14\,011.89$~transactions/s at $N=8192$, with estimated
+elasticities between $0.975$ and $1.025$. This behavior is consistent
+with costs that are approximately independent of batch size over the
+measured range. It does not separately identify the fixed workload term
+$W_{x,0}$.
+
+\begin{figure*}[t]
+    \centering
+    \begin{subfigure}[t]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/01_times_a_batch_time.pdf}
+        \caption{Batch processing time}
+    \end{subfigure}\hfill
+    \begin{subfigure}[t]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/01_times_c_throughput.pdf}
+        \caption{Equivalent phase throughput}
+    \end{subfigure}\hfill
+    \begin{subfigure}[t]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/01_times_d_throughput_elasticity.pdf}
+        \caption{Throughput elasticity}
+    \end{subfigure}
+    \caption{Phase time and derived throughput across batch sizes. Shading in (a) spans one population standard deviation. Throughput in (b) is computed from isolated-phase measurements.}
+    \label{fig:exp1-times}
+\end{figure*}
+
+\begin{table}[t]
+    \centering
+    \caption{Selected measured phase means. CPU work $W$ is in
+    core-seconds; throughput $\Lambda_p$ is derived as $N/T_p$.}
+    \label{tab:exp1-means}
+    \renewcommand{\arraystretch}{1.12}
+    \setlength{\tabcolsep}{3.5pt}
+    \footnotesize
+    \begin{tabular}{lrrrr}
+        \toprule
+        Phase/backend & $N$ & $T_p$ (s) & $W$ &
+        $\Lambda_p$ (tx/s) \\
+        \midrule
+        \texttt{rapidsnark} & 1    & 0.192  & 0.323   & 5.22 \\
+                           & 8192 & 4.567  & 32.322  & 1793.74 \\
+        \texttt{snarkjs}   & 1    & 0.646  & 2.403   & 1.55 \\
+                           & 4096 & 11.950 & 67.488  & 342.75 \\
+                           & 8192 & 25.672 & 129.401 & 319.10 \\
+        Verification       & 1    & 0.592  & 2.214   & 1.69 \\
+                           & 8192 & 0.585  & 2.208   & 14011.89 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsubsection{CPU Work and Memory Occupancy}
+
+Figure~\ref{fig:exp1-resources} separates cumulative CPU work from memory
+occupancy. For \texttt{rapidsnark}, total CPU work increases from
+$0.323$ to $32.322$~core-seconds, while work per transaction reaches its
+smallest sampled value at $N=1024$
+($3.762\times10^{-3}$~core-seconds/transaction). It subsequently rises
+at $2048$ and $4096$, then decreases at $8192$. Thus, the monotonic
+increase in equivalent phase throughput coexists with a nonmonotonic CPU
+cost per transaction. For \texttt{snarkjs}, CPU work per transaction
+decreases at every sampled size, from $2.403$ to
+$1.580\times10^{-2}$~core-seconds/transaction. Verification CPU work
+remains approximately constant, between $2.196$ and
+$2.234$~core-seconds per batch.
+
+Mean peak memory for \texttt{rapidsnark} stays close to $57$~MB through
+$N=128$ and reaches $1.144$~GB at $8192$. For \texttt{snarkjs}, it grows
+from $0.357$ to $12.817$~GB, whereas verification stays between
+$0.341$ and $0.358$~GB. Memory units here are decimal.
+Peak memory divided by $N$ generally decreases across the grid, with local
+departures for \texttt{rapidsnark}. This normalization does not ensure
+that a batch fits a fixed memory budget: admissibility depends on the
+absolute peak and, for the script's optional memory filter, on the
+largest repetition peak.
+
+\begin{figure*}[t]
+    \centering
+    \begin{subfigure}[t]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/02_proving_resources_batch.pdf}
+        \caption{Resources per batch}
+    \end{subfigure}\hfill
+    \begin{subfigure}[t]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/02_proving_resources_per_tx.pdf}
+        \caption{Resources per transaction}
+    \end{subfigure}\hfill
+    \begin{subfigure}[t]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/02_proving_resources_elasticity.pdf}
+        \caption{Amortization elasticity}
+    \end{subfigure}
+    \caption{CPU work and mean peak resident memory during proving with
+    \texttt{rapidsnark} and \texttt{snarkjs}. In (a) and (b), CPU work
+    uses the left axis and peak memory the right. Panel (b) divides both
+    batch measurements by $N$. CPU shading spans one population standard
+    deviation. In (c), positive elasticity indicates that the resource
+    measure per transaction decreases as batch size increases.}
+    \label{fig:exp1-resources}
+\end{figure*}
+
+\subsubsection{Elasticity Decomposition and Interpretation}
+
+The relationship between CPU work and measured phase time gives the
+descriptive identity
+\begin{equation}
+\gamma_{\Lambda,p}(N)
+=\xi_{\mathrm{CPU},p}(N)
++\frac{d\ln R_{\mathrm{eff},p}(N)}{d\ln N}.
+\label{eq:exp1-elasticity-decomposition}
+\end{equation}
+Figure~\ref{fig:exp1-comparison} compares these elasticities.
+For \texttt{rapidsnark}, effective CPU concurrency rises from $1.684$ to
+$7.077$~core-seconds/s across the grid. At $N=2048$, estimated CPU
+amortization is negative ($-0.065$), while throughput elasticity remains
+positive ($0.185$). Their difference, $0.250$, is the logarithmic slope
+of effective concurrency. Increasing observed concurrency therefore
+offsets the local increase in CPU work per transaction in this
+decomposition.
+
+For \texttt{snarkjs}, effective concurrency falls from $5.647$ at
+$N=4096$ to $5.041$ at $8192$. At the latter size, CPU amortization
+remains positive ($0.061$), but the concurrency correction is $-0.164$,
+yielding throughput elasticity $-0.103$. The phase slowdown therefore
+coexists with improving CPU work per transaction. Mean peak memory also
+increases from $8.462$ to $12.817$~GB over this step, but these
+measurements alone do not identify the cause of the slowdown or establish
+a memory bottleneck.
+
+For verification, effective concurrency remains between $3.664$ and
+$3.797$~core-seconds/s, and both CPU amortization and throughput
+elasticity stay close to one. The comparison shows why the equality
+derived in Section~\ref{subsec:batch-amortization-law} requires attention
+to the measured quantities: it concerns a resource throughput bound under
+constant physical capacity. Equation~\eqref{eq:exp1-elasticity-decomposition}
+instead relates measured CPU consumption to phase time. Since
+$R_{\mathrm{eff},p}$ is constructed from these same measurements, this
+decomposition is not an independent validation of that theoretical
+equality.
+
+\begin{figure*}[t]
+    \centering
+    \begin{subfigure}[t]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/04_amortization_vs_throughput_prove_rapidsnark.pdf}
+        \caption{Proving with \texttt{rapidsnark}}
+    \end{subfigure}\hfill
+    \begin{subfigure}[t]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/04_amortization_vs_throughput_prove_snarkjs.pdf}
+        \caption{Proving with \texttt{snarkjs}}
+    \end{subfigure}\hfill
+    \begin{subfigure}[t]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/04_amortization_vs_throughput_verify.pdf}
+        \caption{Local verification}
+    \end{subfigure}
+    \caption{CPU amortization, throughput elasticity, and peak-memory amortization by phase. The difference between throughput elasticity and CPU amortization gives the logarithmic slope of effective CPU concurrency. The memory index describes the change in normalized peak occupancy.}
+    \label{fig:exp1-comparison}
+\end{figure*}
+
+\subsubsection{Observed Optima and Scope of the Experiment}
+
+No deadline or memory budget is imposed in the reported optimum search.
+The selected size for each phase is therefore
+\[
+N_{p,\mathrm{obs}}^\star
+\in\operatorname*{arg\,max}_{N\in\mathcal{N}_{\mathrm{obs}}}
+\frac{N}{T_p(N)}.
+\]
+It equals $8192$ for \texttt{rapidsnark} and verification, and $4096$ for
+\texttt{snarkjs}. The first two maxima occur at the measured boundary,
+so the experiment does not identify a finite intrinsic optimum for these
+phases. For \texttt{snarkjs}, $4096$ is the best point on the sampled
+grid; the unsampled integers and measurement uncertainty prevent
+identifying it with the continuous optimum $N_0$ or the admissible
+integer optimum $N^\star$ from
+Section~\ref{subsec:finite-optimal-batch-size}.
+
+This experiment establishes descriptive scaling patterns for the
+evaluated circuit family. It does not separately identify fixed and
+variable workload terms, calibrate physical capacities, or test sustained
+concurrent batch processing. Consequently, the measured phase times do
+not determine resource bottleneck indices, effective bottleneck
+transitions, or system service throughput. Local verification also
+provides no measurement of Ethereum verification gas or inclusion delay.
+Applying the model to a rollup requires a representative transaction
+workload, explicit resource allocations and protocol limits, and
+measurements of the processing overlap assumed by the service bound.
+
+\subsection{Exp 2 : courbes des différentes valeurs à partir d'un dataset minimal puis comparaison avec les courbes du dataset complet, objectif voir si on peut prédire l'élasticité }
+\subsubsection{Calibration} expérimentations permettant d'obtenir les informations nécessaires pour réaliser les calculs du modèle comme la taille optimale
+
+\subsubsection{Validation} on utilise les couts obtenus pas l'exp précédente pour calculer la taille de batch optimale, la ressource limitante et on compare cela à une autre exp qui permet de valider ces résultats
+
+\subsection{Experiment 3: Dominant Stages Before and After Optimization}
+\label{subsec:exp3}
+
+\subsubsection{Workload and Measurement Protocol}
+
+We compare two campaigns before and after optimizing the SQLite
+transaction pool (revisions \texttt{2dc82c7} and \texttt{a5d5c19},
+respectively). Both use the same reported Linux host (AMD EPYC 7413,
+32 logical CPUs visible to the benchmark), the 14 batch sizes in
+Experiment~1, and ten successful repetitions per size and backend.
+Each local workload consists of $N$ independent unit transfers between
+distinct accounts in a state of $16\,384$ accounts. The baseline opens
+a SQLite connection for each pool operation and writes the new row and
+its final hash in separate autocommit statements. The optimized pool
+reuses a write-ahead logging connection with
+\texttt{synchronous=NORMAL} and commits the insert and hash update in a
+single transaction per transfer. The two campaigns measure the combined
+effect of these changes.
+
+We group the recurring operations into six stages: batch preparation
+(including transaction creation and pool operations), state computation,
+local data availability and persistence, witness generation, proof
+generation, and local verification. Witness generation and proof
+generation are timed separately for both backends. Verification uses
+\texttt{snarkjs}, with results kept by proving backend. The two backend
+panels share the same local-operation measurements within each campaign.
+Stage times sum their constituent operations within each repetition before
+averaging. The local timers exclude one-time worker initialization and the
+final close of the persistent pool. The cryptographic command times
+include process startup. The storage operations cover local serialization,
+compression, and writes. Ethereum publication, on-chain verification,
+and settlement are outside the measured workflow.
+
+\subsubsection{Changes in the Dominant Stage}
+
+Figures~\ref{fig:exp3-stage-times-before} and~\ref{fig:exp3-stage-times-after}
+show the mean elapsed times $T_p(N)$ and their upper envelope
+$\max_p T_p(N)$. A stage is dominant when its mean attains that
+maximum. In the baseline with \texttt{rapidsnark}, local verification
+dominates through $N=256$. Batch preparation overtakes it between
+$N=256$ and $512$ and remains the slowest stage through $N=8192$.
+At $N=8192$, mean batch preparation falls from $15.871$ to $0.727$~s
+after optimization, a factor of $21.8$. The timed insertion step
+accounts for most of this reduction, falling from $15.770$ to
+$0.632$~s.
+
+After optimization, verification remains dominant with \texttt{rapidsnark}
+through $N=1024$. Proof generation alone takes $0.441$~s at $N=1024$
+against $0.597$~s for verification. At $N=2048$, the order reverses
+($0.815$ versus $0.589$~s), and proof generation remains dominant
+through $N=8192$. This pairwise crossing also occurs in the baseline,
+where both stages are below batch preparation at these sizes. Using
+the combined witness-plus-proof time, as in Experiment~1, places its
+crossing with verification between $N=512$ and $1024$ in both campaigns.
+The reported brackets use consecutive sampled sizes. For
+\texttt{snarkjs}, proof generation has the largest mean at every
+sampled size in both campaigns.
+
+\begin{figure*}[t]
+    \centering
+    \begin{subfigure}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/exp3_stage_times_before_rapidsnark.pdf}
+        \caption{\texttt{rapidsnark}}
+    \end{subfigure}\hfill
+    \begin{subfigure}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/exp3_stage_times_before_snarkjs.pdf}
+        \caption{\texttt{snarkjs}}
+    \end{subfigure}
+    \caption{Mean elapsed times by stage before the transaction-pool
+    optimization. Shading shows one population standard deviation and
+    the dashed gray line traces the largest stage mean.
+    Vertical limits are set independently for each panel.}
+    \label{fig:exp3-stage-times-before}
+\end{figure*}
+
+\begin{figure*}[t]
+    \centering
+    \begin{subfigure}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/exp3_stage_times_after_rapidsnark.pdf}
+        \caption{\texttt{rapidsnark}}
+    \end{subfigure}\hfill
+    \begin{subfigure}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/exp3_stage_times_after_snarkjs.pdf}
+        \caption{\texttt{snarkjs}}
+    \end{subfigure}
+    \caption{Mean elapsed times by stage after the transaction-pool
+    optimization. With \texttt{rapidsnark}, the envelope shifts from
+    verification to proof generation between $N=1024$ and $2048$.
+    Shading shows one population standard deviation. Vertical limits
+    are set independently for each panel.}
+    \label{fig:exp3-stage-times-after}
+\end{figure*}
+
+\subsubsection{Implications for Batch Throughput}
+
+Figure~\ref{fig:exp3-derived-rates} compares two rates derived from the
+optimized campaign. Serial execution of the measured stages gives the
+estimate $N/\sum_p T_p(N)$. With independent stages, sufficient overlap
+across batches, and a continuous supply of work, the ideal pipeline
+rate is $N/\max_p T_p(N)$. At $N=8192$, the sequential estimate for
+\texttt{rapidsnark} rises from $384$ to $1322$~transactions/s between
+campaigns and the ideal pipeline rate rises from $516$ to
+$2622$~transactions/s. For \texttt{snarkjs}, the sequential estimate
+at the same size rises from $192$ to $276$~transactions/s, while
+proof generation continues to determine the ideal pipeline rate.
+These estimates apply to the instrumented stages under the assumed
+schedules. Identifying the physical bottleneck in
+Section~\ref{subsec:bottleneck-index-transitions} requires measuring
+shared resource demands and capacities. Applying
+\eqref{eq:ideal-batch-throughput} to sustained rollup operation also
+requires the actual release cadence and overlap across batches.
+
+\begin{figure*}[t]
+    \centering
+    \begin{subfigure}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/exp3_derived_rates_after_rapidsnark.pdf}
+        \caption{\texttt{rapidsnark}}
+    \end{subfigure}\hfill
+    \begin{subfigure}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{img/exp3_derived_rates_after_snarkjs.pdf}
+        \caption{\texttt{snarkjs}}
+    \end{subfigure}
+    \caption{Derived rates after the transaction-pool optimization
+    under serial execution and ideal overlap of the measured stages.
+    The rates use the same stage means as
+    Fig.~\ref{fig:exp3-stage-times-after}.}
+    \label{fig:exp3-derived-rates}
+\end{figure*}
+
+\section{Conclusion}
+
+\begin{thebibliography}{9}
+
+\bibitem{eth-zk}
+Ethereum.org, ``Zero-knowledge rollups,'' Ethereum developer documentation.
+[Online]. Available: \url{https://ethereum.org/developers/docs/scaling/zk-rollups/}
+
+\bibitem{crapis4844}
+D.~Crapis, E.~W. Felten, and A.~Mamageishvili,
+``EIP-4844 economics and rollup strategies,'' arXiv:2310.01155, 2023.
+[Online]. Available: \url{https://arxiv.org/abs/2310.01155}
+
+\bibitem{denningbuzen}
+P.~J. Denning and J.~P. Buzen,
+``The operational analysis of queueing network models,''
+\emph{ACM Computing Surveys}, vol.~10, no.~3, pp.~225--261, 1978.
+\url{https://doi.org/10.1145/356733.356735}
+
+\bibitem{mccandlish}
+S. McCandlish, J. Kaplan, D. Amodei, and OpenAI Dota Team,
+``An Empirical Model of Large-Batch Training,'' 2018.
+\url{https://arxiv.org/abs/1812.06162}
+
+\bibitem{limit}
+Y. You, Y. Wang, H. Zhang, Z. Zhang, J. Demmel, and C.-J. Hsieh,
+``The Limit of the Batch Size,'' 2020. \url{https://arxiv.org/abs/2006.08517}
+
+\bibitem{adabatch}
+A. Devarakonda, M. Naumov, and M. Garland,
+``AdaBatch: Adaptive Batch Sizes for Training Deep Neural Networks,''
+2017, revised 2018. \url{https://arxiv.org/abs/1712.02029}
+
+\bibitem{lamb}
+Y. You et al., ``Large Batch Optimization for Deep Learning:
+Training BERT in 76 minutes,'' ICLR, 2020. \url{https://arxiv.org/abs/1904.00962}
+\end{thebibliography}
+
+\end{document}
+
+
+
