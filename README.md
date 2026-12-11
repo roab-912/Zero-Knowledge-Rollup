@@ -1,182 +1,162 @@
 # A Zero-Knowledge Rollup for Monetary Transactions
 
-> Reference implementation accompanying a CIFRE doctoral thesis (2024–2027) on
-> the use of succinct cryptographic proofs to scale on-chain monetary
-> settlement systems. The artefact instantiates a Groth16-based zk-rollup
-> targeting Ethereum, with EIP-4844 blobs as the data-availability layer.
+A research prototype for measuring how batching monetary transfers changes the cost of a Groth16 rollup, from local execution to an EIP-4844 submission on Ethereum Sepolia. Developed by Rémi Barbier in a CIFRE doctoral project (2024–2027), it is an experimental testbed, **not a production-ready validity rollup**: the current proof does not bind state roots or blob contents to the transfers.
 
----
+## Start with a recorded result
 
-## 1. Abstract
+**8,192 transfers in 4.67 seconds of Groth16 generation with rapidsnark**, averaged over 100 recorded attempts:
 
-This repository contains an end-to-end implementation of a *validity rollup*
-in which a sequence of off-chain monetary transactions is compressed into a
-single zk-SNARK proof, posted to a Layer-1 verifier contract together with a
-reference to the underlying transaction data published as an EIP-4844 blob.
-The rollup is parameterised by the batch cardinality *N* (a power of two), and
-a separate arithmetic circuit and trusted-setup ceremony are produced for each
-*N ∈ {1, 2, 4, 8, 16, 32, 64, …, 8192}*. The artefact is intended as a
-controlled testbed for measuring (i) the proof-generation cost as a function of
-batch size, (ii) the on-chain verification cost on the Ethereum Sepolia
-testnet, and (iii) the data-availability cost of EIP-4844 blob transactions,
-under realistic load conditions reaching 8192 transactions per batch.
+| Batch size | Generation backend | Mean generation time | Calculated generation throughput |
+| ---: | --- | ---: | ---: |
+| 8,192 transfers | rapidsnark (with snarkjs witness calculation) | 4.672569 s | 1,753.21 transfers/s |
 
-The implementation favours methodological transparency over engineering
-sophistication: each component (sequencer, executor, prover, data-availability
-publisher, L1 settlement client) is deliberately small and self-contained, so
-that each measurement can be attributed to a well-identified subsystem.
+The mean recomputed from the [100 raw timings](bench-out/20260301_113715/raw/rapidsnark_timings.json) matches the [summary CSV](bench-out/20260301_113715/rapidsnark_generate_summary.csv). Throughput is `8192 / mean_seconds`. The [campaign manifest](bench-out/20260301_113715/manifest.json) records 100 attempts per size, one warm-up, one second between attempts, Linux 6.12.48 / Debian 13 and Python 3.13.5; it does not identify the CPU or RAM configuration.
 
----
+![Recorded mean generation time by batch size and backend](bench-out/20260301_113715/graph/latency_vs_circuit_size.png)
 
-## 2. System model
+**This is generation throughput, not Ethereum settlement throughput.** The [generation harness](scripts/bench/generate_proofs.py) times witness calculation plus the prover command, including process/Docker overhead. It excludes local execution, DA encoding, KZG work, submission, inclusion and finality. Its legacy `os.system` calls do not enforce successful exit codes, so the timings alone are not 100 independently validated proofs. The manifest's old `figs/` paths differ from the retained figure above in `graph/`.
 
-The system follows the classical four-actor decomposition of a validity
-rollup. Let `S_t ∈ Σ` denote the rollup state at logical time *t* (a mapping
-from accounts to balances), and let *T_t* denote a finite ordered set of user
-transactions submitted between *t* and *t+1*.
+For a review in under five minutes: inspect the raw row for `n=8192`, compare the figure, then read the [circuit](scripts/circuit_template/circuit.circom) and [`submitBatch`](smart_contract/Rollup.sol). The offline commands below retrace the number and execute a small batch.
 
-```
-        ┌────────────┐  POST /add_transaction   ┌─────────────────┐
-   user ─▶│ Sequencer  │ ───────────────────────▶│ persistent pool │
-        └────────────┘                          │   (SQLite/WAL)  │
-                                                 └─────────────────┘
-                                                         │
-                                       get_batch (N max) ▼
-                                                 ┌─────────────────┐
-                                                 │  Batch  (size N)│
-                                                 └─────────────────┘
-                                                         │
-                                                         ▼
-                                                 ┌─────────────────┐
-   off-chain                                     │   Executor      │ S_t  → S_{t+1}
-                                                 └─────────────────┘
-                                                         │
-                                                         ▼
-                                                 ┌─────────────────┐
-                                                 │   Prover (GR16) │ π,  σ_pub
-                                                 └─────────────────┘
-                                                         │
-                                          build blob,    ▼
-                                          KZG commit  ┌──────────────────┐
-                                          versioned   │ DataAvailability │
-                                          hash h_v    │ (local + EIP-4844)│
-                                                       └──────────────────┘
-                                                         │
-                                                         ▼
-   on-chain (Sepolia)                            ┌────────────────────────┐
-                                                 │  Rollup.submitBatch    │
-                                                 │  blobhash(0) == h_v    │
-                                                 │  Verifier_N(π, σ_pub)  │
-                                                 │  S_root ← S_root_after │
-                                                 └────────────────────────┘
+## As batches grow, which stage becomes limiting?
+
+The historical campaign shows generation increasing with batch size while [local snarkjs verification](bench-out/20260301_113715/snarkjs_verify_summary.csv) remains around 0.58–0.59 seconds. At 8,192 transfers, [snarkjs generation](bench-out/20260301_113715/snarkjs_generate_summary.csv) takes about 28.84 seconds versus rapidsnark's 4.67 seconds. These timings do not establish the cause of the backend difference.
+
+A separate [Experiment 3 campaign](bench-out/exp3/full_workflow/manifest.json) separates preparation, state computation, witness, proof, local verification and DA/persistence. Its [stage table](bench-out/exp3/full_workflow/figures/grouped_metrics.csv) contains ten repetitions per stage with 16,384 state accounts. In the [dominance table](bench-out/exp3/full_workflow/figures/dominance.csv), local verification is the largest measured phase for rapidsnark through N=1,024; proof generation is largest from N=2,048 through N=8,192. For snarkjs, proof generation is largest at every measured size. See the [stage-duration figure](bench-out/exp3/full_workflow/figures/01_stage_times.png) and [aggregation methodology](bench-out/exp3/full_workflow/figures/README.md).
+
+This identifies the slowest **measured local phase**, not a proven network or hardware capacity limit. Experiment 3 uses independent synthetic transfers and excludes KZG, RPC, blob propagation, L1 inclusion and finality. Its split witness/proof protocol also differs from the historical combined timer. The runtime holds a lock throughout batch processing, including settlement: `N / sum(stage times)` is a local sequential estimate; `N / max(stage times)` assumes an overlapping pipeline that is not implemented. A single blob imposes a payload ceiling, but these results do not demonstrate that DA limits end-to-end throughput.
+
+## Technical contribution and batch lifecycle
+
+The implementation work connects a parameterized transfer circuit, persistent transaction ingestion, execution and recovery, two proving backends, blob publication and a Solidity verifier registry. The measurement harness then separates setup costs from recurring work and turns retained timings into comparisons of stage dominance. Circom/circomlib supply circuit components; snarkjs and rapidsnark implement Groth16; c-kzg-4844 supplies blob commitments; web3.py and eth-account provide Ethereum calls and signing.
+
+1. **Prepare a batch.** [`main.py`](main.py) starts the rollup with a 15-second batching interval and the snarkjs backend. [`Sequencer`](classes/Sequencer.py) accepts `POST /add_transaction` on `127.0.0.1:5000`; [`TxPool`](classes/TxPool.py) persists transactions in SQLite/WAL. Selection keeps unique senders, rounds down to a power of two and marks selected rows included. The configured maximum is 32,768, independent of which circuit sizes actually exist.
+2. **Execute and prepare inputs.** [`Executor`](classes/Executor.py) applies transfers to a state copy. [`State.hash()`](models/State.py) hashes sorted balance JSON with SHA-256; it is not a Merkle root. [`BatchInput`](classes/BatchInput.py) writes balances before and after the entire batch into the circuit input arrays.
+3. **Generate and check a proof.** The [Circom template](scripts/circuit_template/circuit.circom) is instantiated per batch size, compiled, and given a Groth16 setup and verification key. [`Prover`](classes/Prover.py) uses snarkjs `fullprove`, or snarkjs witness calculation followed by rapidsnark, and invokes local snarkjs verification. Outputs are `proof.json`, `public.json` and an archived proof. The public output is one validity flag.
+4. **Publish data with the call.** [`DataAvailability`](classes/DataAvailability.py) serializes a batch ID, count and length-prefixed transaction JSON, then compresses it with zlib level 9. [`L1Client`](classes/L1Client.py) packs 31 payload bytes per field element into one 131,072-byte blob (126,976 usable bytes), computes its KZG commitment/proof and versioned hash with `ckzg`, and signs a type-3 transaction carrying both blob and `submitBatch` calldata.
+5. **Verify on Sepolia and persist.** [`Rollup.sol`](smart_contract/Rollup.sol), Solidity 0.8.24 / Cancun, checks the previous root and `blobhash(0)`, calls the registered Groth16 verifier, stores the supplied next root and emits `BatchSubmitted`. [`ZKRollup`](classes/ZKRollup.py) writes the DA archive, compressed payload and atomic snapshot after successful submission. With no configured L1 client/rollup it commits locally instead; that is not settlement.
+
+### What the proof actually binds
+
+| Object | Established by the implementation |
+| --- | --- |
+| Transfer checks | For each private tuple: sufficient source funds and positive amount via 64-bit comparators, source/destination inequality, and debit/credit equalities contribute to the public `isValid` output. There is no signature check or authenticated account membership. |
+| A sequence of state transitions | Not established by the circuit: there are no constraints chaining one transfer's balances into the next. The input writer uses whole-batch before/after balances, so dependent transfers or shared recipients can fail the intended per-transfer equalities. The benchmark uses independent transfers. |
+| State roots | Neither root is a circuit input. Solidity checks `stateRootBefore == stateRoot`, then accepts the supplied `stateRootAfter` after proof verification. It does not prove that the transfers produced that root. |
+| Blob contents | The contract compares the supplied versioned hash with the transaction's first blob hash. No circuit commitment links those bytes to its private transfer tuples or roots. It also permits the zero-hash equality when no blob is attached. |
+| Validity flag | Python accepts a nonzero public output, but Solidity does **not** require `input[0] == 1`; verifying a proof of an output of zero is not the same as requiring all transfer checks to pass. |
+
+These boundaries follow directly from the [circuit](scripts/circuit_template/circuit.circom), [input writer](classes/BatchInput.py), [Python prover](classes/Prover.py) and [contract](smart_contract/Rollup.sol). They prevent treating this prototype as a secure monetary settlement system.
+
+## Reproduce locally, starting with saved evidence
+
+All commands below start at the repository root. The first two paths need only Python 3.11+ and its standard library; no credentials, Ethereum endpoint, Docker or paid service is needed.
+
+### 1. Recompute the headline (offline)
+
+```sh
+python -c "import json,statistics; from pathlib import Path; r=next(x for x in json.loads(Path('bench-out/20260301_113715/raw/rapidsnark_timings.json').read_text()) if x['n']==8192); m=statistics.mean(r['timings']); print(len(r['timings']), m, 8192/m)"
 ```
 
-State transitions are settled on Ethereum via a single type-3 (EIP-4844)
-transaction that simultaneously (i) carries the encoded transaction set as a
-single 128 kiB blob and (ii) calls the rollup verifier contract. This binding
-ensures that the data-availability commitment and the validity proof refer to
-the same logical batch, since the contract enforces
-`blobhash(0) = blobVersionedHash` inside the verification function.
+Expected: `100 4.6725692233070735 1753.2110512430252`. Compare with the [CSV](bench-out/20260301_113715/rapidsnark_generate_summary.csv) and [throughput figure](bench-out/20260301_113715/graph/throughput_vs_circuit_size.png). This recomputes an aggregate; it does not regenerate proofs.
 
----
+### 2. Run the supplied two-transfer fixture (offline)
 
-## 3. Cryptographic constructions
-
-### 3.1 Arithmetic circuits
-
-The transition function for a batch of *N* transfers is encoded as a Circom
-circuit
-*C_N : F_r^{m(N)} → F_r* over the BN254 scalar field. For each transaction *i*,
-the circuit verifies:
-
-* `srcBalance[i] - amount[i] = srcBalanceAfter[i]`
-* `destBalance[i] + amount[i] = destBalanceAfter[i]`
-* non-negativity of `srcBalanceAfter[i]`,
-
-and outputs a single public signal *σ_pub ∈ {0,1}* certifying the conjunction
-of the *N* transition constraints. The artefact ships the witnesses, R1CS
-descriptions, and proving/verification keys for *N ∈ {1, 2, 4, 8, 16, 32, 64}*.
-Larger sizes can be regenerated via `scripts/bench/generate_environments.py`, which
-performs the full Powers-of-Tau and Phase-2 ceremonies and emits the Solidity
-verifier through `snarkjs zkey export solidityverifier`.
-
-### 3.2 Proof system
-
-Proofs are produced using **Groth16** in two interchangeable backends:
-
-* `snarkjs` (pure JavaScript) — used as the reference for correctness;
-* `rapidsnark` (C++ via Docker) — used for performance benchmarking.
-
-The mode is selected at construction time (`Prover(state, mode="snarkjs"|"rapidsnark")`).
-For each batch the prover materialises an `input.json`, runs witness generation
-and proof generation, and stores `proof.json`, `public.json`, and a copy of
-`proof.json` archived under `proofs/` for *post hoc* audit.
-
-### 3.3 Data availability
-
-A batch is encoded as a length-prefixed binary record (4 B `batch_id`,
-4 B `tx_count`, then per-transaction `(length, JSON)` pairs), zlib-compressed,
-and packed into a single 4096-element BLS12-381 field-element blob using the
-standard 31-byte-per-element encoding (one zero byte prefix per slot to ensure
-the canonical inequality `value < r`). The KZG commitment, opening proof, and
-versioned hash are computed via the reference `c-kzg-4844` library
-(`pip install ckzg`). The blob, calldata, and versioned hash are then
-co-located in a single EIP-4844 type-3 transaction.
-
----
-
-## 4. Settlement layer
-
-### 4.1 Verifier contracts
-
-For each batch size *N*, the snarkjs-generated `Groth16Verifier` is deployed
-to Sepolia. All circuits in the present artefact expose a single public
-signal, hence the verifier ABI uniformly exhibits the signature
-`verifyProof(uint[2], uint[2][2], uint[2], uint[1])`.
-
-### 4.2 Rollup contract
-
-The orchestrating contract (`smart_contract/Rollup.sol`, Solidity 0.8.24,
-target EVM Cancun) maintains:
-
-* `bytes32 stateRoot` — the canonical commitment to the L2 account balances,
-  initialised at deployment to `SHA-256( JSON(initial_balances) )`;
-* `mapping(uint256 ⇒ address) verifiers` — a registry from batch size to
-  Groth16 verifier address;
-* `uint256 batchCount` — a monotonic batch counter.
-
-The settlement entry point is
-
-```solidity
-function submitBatch(
-    uint256 batchSize,
-    uint[2]   calldata a,
-    uint[2][2] calldata b,
-    uint[2]   calldata c,
-    uint[1]   calldata input,
-    bytes32   stateRootBefore,
-    bytes32   stateRootAfter,
-    bytes32   blobVersionedHash
-) external;
+```sh
+python scripts/bench/measure_rollup_local.py --size 2 --rep 1 --workdir bench-out/readme-example/local --output bench-out/readme-example/local.json
 ```
 
-which (i) asserts liveness against replay via `stateRootBefore == stateRoot`,
-(ii) asserts data availability via `blobhash(0) == blobVersionedHash`,
-(iii) delegates verification to `verifiers[batchSize]`, (iv) updates the state
-root, and (v) emits `BatchSubmitted` for off-chain indexing.
+The [worker](scripts/bench/measure_rollup_local.py) transfers one unit from accounts `0` and `1` to `2` and `3`. Expected final balances: `999999, 999999, 1000001, 1000001`. It records 15 successful local stages in `local.json`, writes `local/input.json`, `local/batch/batch_1.json`, `local/blob/blob_1.bin` and `local/snapshot.json`, and uses its own SQLite database. It generates neither a SNARK nor an L1 transaction. This path was exercised with Python 3.14 on Windows during this README revision.
 
-This contract is intentionally minimal: it implements neither deposits nor
-withdrawals, and it does not enforce any policy on the *contents* of the blob.
-The single state-transition predicate is the validity of the SNARK with
-respect to the public signals; the blob commitment ensures that the input to
-that predicate is publicly retrievable.
+For older retained application output, inspect [batch 2](batch/batch_2.json), its [compressed payload](blob/blob_2.bin) and [archived proof](proofs/proof_2.json). These files alone do not provide a receipt or a complete proof-verification bundle.
 
-### 4.3 Deployed instances (Sepolia)
+### 3. Regenerate the stage analysis (offline after dependency installation)
 
-The artefact has been deployed to the Ethereum **Sepolia** testnet
-(chain id 11155111). The addresses below correspond to the verifier and
-rollup contracts referenced by the running system and can be inspected
-directly on Etherscan.
+```sh
+python -m pip install numpy matplotlib scipy
+python scripts/analysis/exp3.py --from bench-out/exp3/full_workflow --outdir bench-out/readme-example/figures
+```
+
+Expected: stage/grouped CSVs, dominance tables, figures and a methodology README in the new output directory. This uses recorded data. See [Experiment 3 instructions](scripts/analysis/README_exp3.md) for detailed versus grouped views and measurement exclusions. The older [graph script](scripts/analysis/generate_graph_from_bench_out.py) regenerates the historical figures using its hard-coded campaign path; it additionally needs `scienceplots` and writes into that campaign's `graph/` directory.
+
+The analysis regeneration was also exercised during this revision. Existing checks cover [pool atomicity, persistence and concurrency](scripts/bench/test_txpool.py) and [stage aggregation and crossover calculations](scripts/analysis/test_exp3.py):
+
+```sh
+python -m unittest discover -s scripts/bench -p test_txpool.py
+python -m unittest discover -s scripts/analysis -p test_exp3.py
+```
+
+Both suites passed during this revision (7 pool tests; 11 analysis tests with 1 skipped because an optional historical dataset is absent). These are not a security audit or an end-to-end settlement test.
+
+### 4. Acquire a new proof experiment
+
+Use Linux (or WSL) for process-level CPU/RAM/I/O measurements. Install Python dependencies from [requirements.txt](requirements.txt), Node.js 18+, snarkjs 0.7.x and Circom 2.x on `PATH`. The repository [Dockerfile](scripts/bench/rapidsnark/Dockerfile) records Circom 2.2.2, snarkjs 0.7.5 and Node 22 as a concrete toolchain reference. Python requirements specify minimum versions, not a locked environment; `psutil` enables additional resource collection and `scienceplots` is used by the legacy generation/plot scripts.
+
+```sh
+python -m pip install -r requirements.txt
+python -m pip install psutil scienceplots
+python scripts/bench/measure_zk_resources.py --sizes 1,2 --prover snarkjs --rapidsnark-mode off --repeat 3 --rollup-local --out-dir bench-out/readme-new
+python scripts/analysis/exp3.py --from bench-out/readme-new --outdir bench-out/readme-new/figures
+```
+
+The collector generates circuits and setup material under the output directory, then records witness, proof, local verification and local rollup stages. Setup is separate from recurring batch timings. Expect a manifest, command logs, `steps.csv`, raw samples and derived figures. Tool installation requires downloads; once installed, this experiment does not need Sepolia or a wallet. Circom is absent in the README revision environment, so this full generation path was not executed here.
+
+**Circuit artifacts are not shipped in Git:** [`.gitignore`](.gitignore) excludes `circuits/*`, R1CS, witnesses and keys. Use `--skip-setup --circuits-dir <complete-circuit-directory>` only after generating them. To scale up, use `--max-exponent 13`; for native rapidsnark add `--prover both --rapidsnark-mode native --rapidsnark-bin /path/to/prover --require-rapidsnark`. Keep workload, state-account count and machine configuration explicit when comparing campaigns.
+
+<details>
+<summary>Additional experiment and runtime instructions</summary>
+
+The legacy [generate_proofs.py](scripts/bench/generate_proofs.py) reproduces the combined timing protocol, but its current defaults are **25 attempts and five-second sleeps**, not the retained campaign's 100 and one second. Set `attempts=100`, `sleep_between=1.0`, the size list and `warmup=True` to match that manifest. It requires complete `circuits/<N>` inputs/keys and a running `debian_rapidsnark` container exposing the prover and circuit directories under `/mnt/projet`. It overwrites per-size proof outputs. Do not mix its combined timer with Experiment 3's proof-only column.
+
+The [environment generator](scripts/bench/generate_environments.py) provides the per-size circuit/setup workflow (`python scripts/bench/generate_environments.py circuits 6` covers powers of two through 64); the resource collector above offers an isolated output directory and logs. These are development ceremonies, not independently conducted trusted setups.
+
+The [Docker guide](scripts/bench/rapidsnark/README.md) explains process versus host-wide resource attribution. Its old `scripts/rapidsnark` command paths are stale. Files now live under `scripts/bench/rapidsnark`; the [Compose file](scripts/bench/rapidsnark/docker-compose.yml) also needs its repository mount corrected from `../..:/work` to `../../..:/work` before using its wrapper from this layout.
+
+For full runtime operation, install `requirements.txt` and supply `.env`:
+
+| Variable | Use |
+| --- | --- |
+| `INITIAL_BALANCE`, `NB_INITIAL_WALLET` | Initial balance per account and account count; use integer-valued balances for circuit experiments. |
+| `EPOCH` | Number of batches per local archive rotation. |
+| `WS_ADDRESS` | Sepolia HTTP(S) or WebSocket RPC endpoint. A hosted provider may require an API key; no particular paid provider is required by the code. |
+| `WALLET_PRIVATE_KEY`, `WALLET_ADDRESS` | Signing key and corresponding test address; deployment and submission need Sepolia test ETH. |
+| `TRUSTED_SETUP_PATH` | Path to the local [KZG setup file](trusted_setup.txt), separate from Groth16 circuit setup. |
+| `CIRCUIT_<N>_ADDRESS`, `ROLLUP_ADDRESS` | Deployed verifier addresses and rollup address. |
+
+The original KZG setup source is `https://raw.githubusercontent.com/ethereum/c-kzg-4844/main/src/trusted_setup.txt`.
+
+Deployment uses solc 0.8.24 (downloaded by py-solc-x if absent), Cancun EVM, one verifier per size and a rollup initialized from the configured balance JSON. It registers verifiers and writes addresses to `.env` and the rollup ABI to disk. **The current [deployment script](scripts/chain/deploy_contracts.py) and [inspection script](scripts/chain/inspect_rollup.py) resolve `PROJECT_ROOT` to `scripts/`, one level too shallow.** Correct that root to `Path(__file__).resolve().parents[2]` before using their intended commands:
+
+```sh
+python scripts/chain/deploy_contracts.py --sizes 1,2,4,8,16,32,64
+python main.py
+```
+
+In another terminal:
+
+```sh
+python scripts/chain/send_transaction.py
+python scripts/chain/inspect_rollup.py
+```
+
+`--skip-existing` skips already configured verifier deployments; it still deploys a new Rollup. The [load generator](scripts/chain/send_transaction.py) currently sends one transfer, configurable via its round constants. `main.py` requires matching circuits under `circuits/<N>` and starts the API as well as the batching loop. Preserve existing archives and snapshots when preparing a fresh run: the runtime restores `storage/last_committed.json`, falling back to the latest batch archive, before considering initial balances. A fresh deployment must have a matching local state; divergence produces a warning, not reconciliation.
+
+[Batch-cost measurement](scripts/bench/measure_batch_cost.py) records gas/receipt data; [settlement-latency measurement](scripts/bench/measure_settlement_latency.py) exercises the on-chain path. Both require network access, configured contracts, proof artifacts and a funded test signer. They are distinct from the offline generation benchmark. No live deployment or submission was performed for this README.
+
+</details>
+
+## Prototype limits
+
+- The proof/root/blob gaps above, missing transaction signatures, and absent deposits/withdrawals make this unsuitable for mainnet funds. There is no audit result claimed here.
+- The sequencer is centralized. Python balances use floating point; the circuit operates over a finite field with comparator assumptions, not a complete fixed-point monetary model.
+- One blob permits at most 126,976 compressed payload bytes in this encoder. The transfer count that fits depends on the data and compression; 8,192 is a benchmark size, not a guaranteed blob capacity.
+- [`Prover`](classes/Prover.py) ignores shell exit codes and bases acceptance on the public-output file; stale files or failed commands are a reliability risk.
+- Selected transactions are marked included before execution/settlement. Failure paths do not automatically requeue them. L1 confirmation and local archive/snapshot persistence are not one atomic commit; crash recovery can diverge from chain state.
+- Development setup contributions are scripted. Independently trusted ceremony material, a complete authenticated state-transition circuit and robust settlement/recovery remain work to do.
+
+## Documented Sepolia instances
+
+These are the addresses recorded in the previous README, preserved as historical test references (chain ID 11155111). Current bytecode, availability and correspondence with this source revision have not been independently revalidated here.
 
 | Component        | Batch size *N* | Address                                                                                                                          |
 | ---------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------- |
@@ -189,378 +169,23 @@ directly on Etherscan.
 | Groth16Verifier  | 32             | [`0x4fa879Dd6220d43EDF80de874eFd0F44138A1AAf`](https://sepolia.etherscan.io/address/0x4fa879Dd6220d43EDF80de874eFd0F44138A1AAf) |
 | Groth16Verifier  | 64             | [`0x6411AaDC22fda639905c2e252AD12c620bCc5e58`](https://sepolia.etherscan.io/address/0x6411AaDC22fda639905c2e252AD12c620bCc5e58) |
 
-Submitted batches and their EIP-4844 blobs can additionally be inspected on
-[Blobscan](https://sepolia.blobscan.com/) by filtering on the `from` field
-of the rollup deployer or by following the `BatchSubmitted` event log of the
-rollup contract above. Verifier addresses for the larger batch sizes
-(*N ∈ {128, 256, …, 8192}*) are not pinned in this artefact and are
-regenerated locally on demand via `scripts/chain/deploy_contracts.py`.
+Use the rollup's `BatchSubmitted` events and [Sepolia Blobscan](https://sepolia.blobscan.com/) to investigate submissions and available blob data. No verifier addresses above size 64 are pinned here.
 
----
+## Paper, credits and reuse
 
-## 5. Repository layout
+The repository includes the manuscript **“Modeling Batch Scalability in Ethereum Rollups: Amortization, Bottlenecks, and Optimal Batch Size”**, by Remi Barbier and Francoise Sailhan: [LaTeX source and bibliography](paper/main.tex). It develops the batching model and distinguishes amortization, stage timing and resource bottlenecks. Publication venue/status is not established by this README. Scientific references remain in the manuscript bibliography.
 
-```
-zk_rollup/
-├── classes/
-│   ├── ZKRollup.py            orchestrator (batching loop, snapshot, recovery)
-│   ├── Sequencer.py           FastAPI ingestion + power-of-two batch selection
-│   ├── TxPool.py              SQLite/WAL persistent transaction pool
-│   ├── Executor.py            state transition function (off-chain replay)
-│   ├── Prover.py              Groth16 driver + on-chain submission
-│   ├── DataAvailability.py    JSON archives + binary blob payload
-│   └── L1Client.py            EIP-4844 type-3 transaction builder
-├── models/                    Transaction, Batch, State, request DTOs
-├── circuits/<N>/              Per-size Circom artefacts (r1cs, zkey, vk, …)
-├── smart_contract/
-│   ├── Rollup.sol             settlement contract (Cancun)
-│   └── abi/Rollup.json        ABI emitted by the deployment script
-├── scripts/
-│   ├── chain/                 on-chain interaction
-│   │   ├── deploy_contracts.py        automated deployment to Sepolia
-│   │   ├── inspect_rollup.py          on-chain state / event tail
-│   │   └── send_transaction.py        asynchronous load generator
-│   ├── bench/                 measurement harnesses
-│   │   ├── measure_zk_resources.py    CPU / RAM / I-O per Groth16 phase
-│   │   ├── measure_batch_cost.py      empirical G_batch on Sepolia
-│   │   ├── measure_settlement_latency.py  end-to-end settlement latency
-│   │   ├── generate_proofs.py         snarkjs / rapidsnark proving bench
-│   │   ├── generate_environments.py   per-size circuit ceremony driver
-│   │   └── rapidsnark/                Docker image + helper scripts
-│   ├── collect/               on-chain / market data collection
-│   ├── analysis/              figures and LaTeX tables from raw results
-│   └── circuit_template/      circuit.circom + vendored circomlib
-├── batch/                     DA archives (one JSON per committed batch)
-├── blob/                      compressed blob payloads (debug / fallback)
-├── proofs/                    archived proofs per batch
-├── storage/                   txpool.db (SQLite) + last_committed.json
-├── bench-out/                 raw measurements and generated figures
-├── main.py                    runtime entry point
-└── requirements.txt
-```
+This work was conducted under a CIFRE doctoral grant (Convention Industrielle
+de Formation par la Recherche), partnering Vistory with the host academic
+laboratory. The implementation depends on `circom`, `snarkjs`, `rapidsnark`,
+the `c-kzg-4844` reference implementation of EIP-4844 polynomial commitments,
+and the `web3.py` and `eth-account` toolchains; their authors are gratefully
+acknowledged.
 
----
+The vendored [circomlib](scripts/circuit_template/circomlib/README.md) retains its upstream credits and licensing notices. Individual source files also contain license headers; the repository-level reuse notice below is preserved as written.
 
-## 6. Reproducibility
-
-### 6.1 Software prerequisites
-
-* Python ≥ 3.11 (tested with 3.14)
-* Node.js ≥ 18 with `snarkjs ≥ 0.7`, `circom ≥ 2.1`
-* solc 0.8.24 (auto-installed by `py-solc-x`)
-* `c-kzg-4844` Ethereum trusted setup (≈ 410 kB, public)
-* Optional: Docker, with the `rapidsnark` image, for the C++ prover backend
-
-Python dependencies are pinned in `requirements.txt`:
-
-```
-pip install -r requirements.txt
-```
-
-### 6.2 Environment configuration
-
-The runtime expects the following entries in `.env`:
-
-| Key                   | Description                                                 |
-| --------------------- | ----------------------------------------------------------- |
-| `INITIAL_BALANCE`     | Per-account initial balance used to seed `S_0`.             |
-| `NB_INITIAL_WALLET`   | Number of accounts in `S_0`.                                |
-| `EPOCH`               | Number of batches per DA epoch (controls archival rotation).|
-| `WS_ADDRESS`          | Sepolia JSON-RPC endpoint (HTTPS or WSS).                   |
-| `WALLET_ADDRESS`      | Deployer / sequencer L1 address.                            |
-| `WALLET_PRIVATE_KEY`  | Private key controlling `WALLET_ADDRESS`.                   |
-| `TRUSTED_SETUP_PATH`  | Path to the c-kzg-4844 trusted setup (`trusted_setup.txt`). |
-| `CIRCUIT_<N>_ADDRESS` | Verifier contract address for batch size *N*.               |
-| `ROLLUP_ADDRESS`      | Rollup contract address (settlement entry point).           |
-
-The trusted setup may be obtained from:
-
-```
-https://raw.githubusercontent.com/ethereum/c-kzg-4844/main/src/trusted_setup.txt
-```
-
-### 6.3 Deployment
-
-A single command compiles every `circuits/<N>/verifier.sol` with solc 0.8.24
-under EVM target Cancun, deploys each verifier to Sepolia, deploys the
-`Rollup` contract with `S_root_0 = SHA-256(JSON(S_0))`, registers each verifier
-through `setVerifier(N, addr)`, and writes all addresses back into `.env`:
-
-```
-python scripts/chain/deploy_contracts.py
-```
-
-Verifiers already known in `.env` can be skipped with `--skip-existing`,
-which is convenient for redeploying solely the Rollup after an experimental
-restart.
-
-### 6.4 Operation
-
-```
-python main.py                       # launches the rollup loop
-python scripts/chain/send_transaction.py   # asynchronous load generator
-python scripts/chain/inspect_rollup.py     # on-chain state and event tail
-```
-
-Recovery semantics: at boot, `ZKRollup` reloads its state from
-`storage/last_committed.json` (written atomically after each successful
-on-chain commit). If the snapshot is absent, the latest `batch/batch_*.json`
-acts as a fallback. Once initialised, the runtime reads `Rollup.stateRoot()`
-on Sepolia and emits a divergence warning if the on-chain root does not match
-the local one — a precondition for the next `submitBatch` to succeed.
-
----
-
-## 7. Experimental design
-
-The artefact is instrumented to support three families of measurements.
-
-### 7.1 Off-chain proof cost
-
-For each *N*, the proving time *T_p(N)* and the size of the resulting witness
-are reported by the prover. `scripts/analysis/generate_graph_from_bench_out.py` plots
-*T_p(N)* under both `snarkjs` and `rapidsnark` backends. Linear behaviour is
-expected up to constraints of the Powers-of-Tau ceiling.
-
-### 7.2 On-chain verification cost
-
-Each `Rollup.submitBatch` transaction emits `BatchSubmitted`; gas usage is
-reported in the transaction receipt and indexed by Etherscan/Blobscan. Because
-all circuits expose a single public input, the per-batch verification gas is
-quasi-constant in *N*, providing an interesting baseline against alternative
-proving systems (e.g. PLONK, Halo2, STARK-based rollups).
-
-### 7.3 Data-availability cost
-
-Blob gas (`maxFeePerBlobGas`) and effective blob gas price are extracted from
-the receipt. Since at most one blob is attached per submission, payload
-compression governs the maximum *N* representable in a single blob; this
-artefact zlib-compresses a JSON serialisation, which is intentionally
-sub-optimal but auditable.
-
----
-
-## 8. Empirical performance evaluation
-
-This section reports the empirical proving and verification costs of the
-artefact, measured under controlled conditions. The campaign discussed below
-corresponds to the manifest
-`bench-out/20260301_113715/manifest.json` (acquisition date 2026-03-01); raw
-per-attempt timings are stored as JSON under
-`bench-out/20260301_113715/raw/`, summary CSVs at the campaign root, and the
-derived figures under `bench-out/20260301_113715/graph/`.
-
-### 8.1 Experimental protocol
-
-Measurements were conducted on a Linux 6.12.48 host (Debian 13, x86-64,
-glibc 2.41) running CPython 3.13.5. For each batch size
-*N ∈ {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192}* — powers
-of two up to the single-blob ceiling — we performed 100 independent attempts,
-separated by a one-second sleep, and preceded by a single warm-up invocation
-to stabilise the OS page cache and the JavaScript JIT. Three quantities were
-recorded for each attempt:
-
-* *T_p^R(N)* — wall-clock proving time using the `rapidsnark` (C++) backend;
-* *T_p^S(N)* — wall-clock proving time using the `snarkjs` (JavaScript) backend;
-* *T_v^S(N)* — wall-clock verification time using `snarkjs verify`.
-
-All values reported below are arithmetic means over the 100 attempts.
-
-### 8.2 Proving time
-
-Table 1 reports the empirical mean proving time and the resulting throughput
-*Θ(N) = N / T_p(N)* for both backends.
-
-| N    | T_p^R (s) | Θ_R (tx/s) | T_p^S (s) | Θ_S (tx/s) | T_p^S / T_p^R |
-|-----:|----------:|-----------:|----------:|-----------:|--------------:|
-|    1 |   0.198   |       5.04 |    0.652  |       1.53 |          3.29 |
-|    2 |   0.199   |      10.06 |    0.662  |       3.02 |          3.33 |
-|    4 |   0.202   |      19.85 |    0.673  |       5.94 |          3.34 |
-|    8 |   0.205   |      38.96 |    0.692  |      11.56 |          3.37 |
-|   16 |   0.212   |      75.38 |    0.728  |      21.99 |          3.43 |
-|   32 |   0.225   |     142.16 |    0.790  |      40.53 |          3.51 |
-|   64 |   0.242   |     263.96 |    0.897  |      71.37 |          3.70 |
-|  128 |   0.277   |     462.54 |    1.101  |     116.27 |          3.98 |
-|  256 |   0.349   |     732.83 |    1.435  |     178.36 |          4.11 |
-|  512 |   0.485   |    1056.70 |    2.096  |     244.30 |          4.33 |
-| 1024 |   0.790   |    1296.70 |    3.453  |     296.55 |          4.37 |
-| 2048 |   1.341   |    1527.09 |    6.386  |     320.72 |          4.76 |
-| 4096 |   2.437   |    1681.04 |   13.893  |     294.83 |          5.70 |
-| 8192 |   4.673   |    1753.21 |   28.843  |     284.02 |          6.17 |
-
-![Mean proving latency T_p(N) for both backends, log–log axes.](bench-out/20260301_113715/graph/latency_vs_circuit_size.png)
-
-*Figure 1.* Mean proving time *T_p(N)* against batch size *N*, both backends.
-The two curves are visibly parallel in the linear regime, with a constant
-multiplicative offset reflecting the per-call constant-factor advantage of the
-native backend.
-
-Two regimes are visible. For small *N* (typically *N ≤ 32* under `rapidsnark`,
-*N ≤ 16* under `snarkjs`), proving time is dominated by a constant overhead β
-— process spawn, key loading, witness initialisation — and the curve is
-quasi-flat: *T_p(N) ≈ β*. For large *N* (*N ≥ 256*), the behaviour is well
-approximated by an affine model *T_p(N) ≈ α N + β*, consistent with the
-asymptotic O(|C|) cost of Groth16 proof generation in the circuit size *|C|*.
-A linear regression restricted to *N ∈ {256, 512, …, 8192}* yields:
-
-* `rapidsnark`: α_R ≈ 5.45 × 10⁻⁴ s/tx, β_R ≈ 2.0 × 10⁻¹ s
-* `snarkjs`   : α_S ≈ 3.65 × 10⁻³ s/tx (with a positive higher-order term
-  evidenced by *T_p^S(4096) / T_p^S(2048) ≈ 2.18*, see §8.5)
-
-The marginal per-transaction proving cost of `rapidsnark` is therefore
-approximately one order of magnitude lower than that of `snarkjs`. The
-end-to-end wall-clock speedup grows monotonically with *N*, from a factor 3.3
-at *N = 1* — where the constant overhead dominates — to a factor 6.2 at
-*N = 8192*.
-
-### 8.3 Amortised proving cost
-
-Define τ(N) = *T_p(N) / N*, the amortised proving cost per transaction. Under
-`rapidsnark`, τ decreases from 198 ms/tx at *N = 1* to ≈ 570 µs/tx at
-*N = 8192*, a 347-fold reduction; under `snarkjs`, τ decreases from
-652 ms/tx to 3.52 ms/tx, a 185-fold reduction. The corresponding throughput
-gains *Θ(8192) / Θ(1)* coincide numerically, by definition. This monotone
-amortisation is the canonical reading of "compression" in a validity rollup:
-the per-transaction off-chain cost decays super-linearly in the
-overhead-dominated regime, then asymptotes to the constant α once the linear
-regime is reached around *N ≈ 256*.
-
-![Amortised per-transaction proving cost τ(N) = T_p(N)/N.](bench-out/20260301_113715/graph/time_per_tx_vs_circuit_size.png)
-
-*Figure 2.* Amortised proving cost τ(N) = *T_p(N)/N* per transaction,
-log–log axes. The descending slope of magnitude one in the small-*N* regime
-reflects τ ≈ β/*N* (overhead amortisation); the asymptote on the right
-corresponds to the marginal cost α.
-
-![Realised throughput Θ(N) = N / T_p(N) against batch size.](bench-out/20260301_113715/graph/throughput_vs_circuit_size.png)
-
-*Figure 3.* Realised throughput Θ(N) = *N / T_p(N)*. Throughput grows
-super-linearly in *N* during the overhead-dominated regime and saturates at
-the asymptote 1/α (≈ 1830 tx/s for `rapidsnark`, ≈ 274 tx/s for `snarkjs`).
-The slight downward inflexion of `snarkjs` past *N = 2048* is the throughput
-signature of the super-linear regression discussed in §8.5.
-
-### 8.4 Verification time
-
-The mean snarkjs verification time *T_v^S(N)* is reported in Table 2.
-
-| N    | T_v^S (s) |   | N    | T_v^S (s) |
-|-----:|----------:|---|-----:|----------:|
-|    1 |   0.5875  |   |  128 |   0.5905  |
-|    2 |   0.5899  |   |  256 |   0.5876  |
-|    4 |   0.5904  |   |  512 |   0.5880  |
-|    8 |   0.5899  |   | 1024 |   0.5854  |
-|   16 |   0.5886  |   | 2048 |   0.5853  |
-|   32 |   0.5855  |   | 4096 |   0.5875  |
-|   64 |   0.5858  |   | 8192 |   0.5835  |
-
-The 14 sample means lie in the interval [0.5835, 0.5905] s, with empirical
-mean 0.5875 s and standard deviation across *N* below 2 ms. *T_v* is therefore
-statistically indistinguishable across batch sizes, empirically confirming
-the canonical property of Groth16 that verification cost is independent of
-the circuit size: the verifier evaluates a fixed three-pairing equation on
-the single public input σ_pub, irrespective of *N*. This O(1) verifier is
-the structural source of the scaling argument — at fixed on-chain
-verification budget, doubling *N* halves the per-transaction settlement
-cost, until other resources (data availability, prover memory, circuit-size
-ceremony) become binding.
-
-### 8.5 Scaling regime and backend comparison
-
-We define the doubling ratio *ρ(N) = T_p(2N) / T_p(N)*. In a strictly linear
-regime ρ → 2, while ρ < 2 indicates residual overhead amortisation and ρ > 2
-reveals super-linear degradation. The two backends behave very differently in
-the upper range:
-
-|  2N / N    | rapidsnark ρ | snarkjs ρ |
-|-----------:|-------------:|----------:|
-|   64 /  32 |        1.08  |     1.14  |
-|  256 / 128 |        1.26  |     1.30  |
-| 1024 / 512 |        1.63  |     1.65  |
-| 2048 /1024 |        1.70  |     1.85  |
-| 4096 /2048 |        1.82  |     2.18  |
-| 8192 /4096 |        1.92  |     2.08  |
-
-`rapidsnark` converges towards the theoretical limit ρ = 2 from below and
-remains within the linear regime up to *N = 8192*. `snarkjs`, by contrast,
-exhibits a clear super-linear inflexion past *N ≈ 2048* (ρ ≈ 2.18 at the
-4096 / 2048 transition), most plausibly attributable to V8 garbage-collection
-pressure and the memory footprint of large-*N* witness vectors. This places a
-practical engineering bound on the JavaScript backend well before the
-single-blob payload bound is reached, and motivates the use of the native
-backend whenever batch sizes approach the upper end of the supported range.
-
-![Scaling efficiency of the prover backends as a function of batch size.](bench-out/20260301_113715/graph/scaling_efficiency.png)
-
-*Figure 4.* Scaling efficiency. The flat plateau on the left is the
-overhead-dominated regime (proof cost essentially independent of *N*); the
-descending tail on the right traces the marginal-cost regime, with `snarkjs`
-peeling away from `rapidsnark` past *N ≈ 2048* — the empirical signature of
-the V8 memory-pressure inflexion.
-
-### 8.6 Discussion
-
-Three observations are central.
-
-1. *Backend choice is not aesthetic.* For the same Groth16 proof system, the
-   `rapidsnark` backend is between 3.3× and 6.2× faster than `snarkjs` over
-   the explored range. Beyond *N ≈ 2048*, the gap widens further as the
-   JavaScript backend leaves the linear regime. On the orchestrator's wall
-   clock at *N = 8192*, the difference (≈ 4.7 s versus ≈ 28.8 s) is large
-   enough to be a binding constraint relative to typical L1 block times.
-2. *The system is bandwidth-bound, not proof-bound.* At
-   Θ_R(8192) ≈ 1753 tx/s, a single 4.67-second proof attests to 8192
-   transactions, comfortably within the 12-second slot budget on Sepolia.
-   The practical bottleneck under the present design is therefore the
-   data-availability layer — a single EIP-4844 blob carries ≈ 127 kB of
-   usable JSON-encoded payload — rather than the cryptographic cost of
-   proof generation. Tightening the binary serialisation, or extending the
-   contract to consume `blobhash(i)` for *i ≥ 1*, are the immediate levers.
-3. *Verification is asymptotically free per transaction.* Because *T_v* is
-   constant in *N*, the on-chain settlement cost amortised per transaction
-   decays as 1/*N* and is rapidly dominated by intrinsic transaction
-   overhead and blob-gas pricing rather than by SNARK verification itself.
-   This is precisely the mechanism by which validity rollups translate
-   proof succinctness into throughput scaling.
-
-The figures in `bench-out/20260301_113715/graph/` provide a graphical view
-of the same observations: `latency_vs_circuit_size`,
-`throughput_vs_circuit_size`, `time_per_tx_vs_circuit_size`, and
-`scaling_efficiency`. New campaigns can be acquired through the bench
-harness and re-rendered with `scripts/analysis/generate_graph_from_bench_out.py`.
-
----
-
-## 9. Limitations and threat model
-
-The artefact is a research prototype and **must not** be deployed to mainnet
-under its present form. The following limitations are acknowledged
-explicitly, in increasing order of severity:
-
-1. *Authentication.* User transactions are accepted by the sequencer over an
-   unauthenticated REST endpoint. No signature scheme is enforced at the
-   protocol boundary; integrating EdDSA over the BabyJubJub curve at the
-   circuit level (already vendored in `circomlib`) is straightforward and
-   foreseen as future work.
-2. *Single-blob bound.* A single 128 kiB blob caps the JSON-encoded payload at
-   ≈ 127 kB. With JSON serialisation this bounds *N* below 8192 in practice.
-   A binary serialisation, or a multi-blob extension paired with a
-   `blobhash(i)` loop in the contract, lifts this restriction.
-3. *Centralised sequencer.* Ordering is controlled by a single FastAPI
-   process. Decentralising the sequencer (PBS-style or shared-sequencer
-   protocols) is out of scope.
-4. *Initial trusted setup.* Each circuit requires a separate Powers-of-Tau
-   contribution; the script chains contributions but a real ceremony with
-   independent participants remains the user's responsibility.
-5. *No rollback on settlement failure.* Although the orchestrator now defers
-   local persistence until after on-chain confirmation, a sequencer crash
-   between L1 confirmation and snapshot write yields a recoverable but
-   ambiguous local state. A two-phase commit on the snapshot would close
-   this gap.
-
----
-
-## 10. License and reuse
+<details>
+<summary>License and reuse — all rights reserved; no open-source licence granted</summary>
 
 **Copyright © Rémi Barbier. All rights reserved.**
 
@@ -604,13 +229,4 @@ no clause of this section shall be construed to grant, by implication,
 estoppel, or otherwise, any licence under any patent, trademark, copyright,
 or other intellectual property right, except as explicitly stated above.
 
----
-
-## 11. Acknowledgements
-
-This work was conducted under a CIFRE doctoral grant (Convention Industrielle
-de Formation par la Recherche), partnering Vistory with the host academic
-laboratory. The implementation depends on `circom`, `snarkjs`, `rapidsnark`,
-the `c-kzg-4844` reference implementation of EIP-4844 polynomial commitments,
-and the `web3.py` and `eth-account` toolchains; their authors are gratefully
-acknowledged.
+</details>
